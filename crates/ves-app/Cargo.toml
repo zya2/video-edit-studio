@@ -1,0 +1,19 @@
+[package]
+name = "ves-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "video-edit-studio GUI application (egui/eframe)"
+
+[[bin]]
+name = "video-edit-studio"
+path = "src/main.rs"
+
+[dependencies]
+ves-core = { path = "../ves-core" }
+ves-media = { path = "../ves-media" }
+eframe = "0.29"
+rfd = "0.14"
+serde.workspace = true
+serde_json.workspace = true
