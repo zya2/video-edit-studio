@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.1 - 2026-12-11
+
+- Windows版リリースzipに FFmpeg（ffmpeg.exe / ffprobe.exe、GPL v3）を同梱。解凍するだけで使えるようになった
+- FFmpeg の検索パスに exeフォルダ内の `ffmpeg` サブフォルダを追加
+
 ## v0.1.0 - 2026-12-11
 
 Phase 1（土台）の初回リリース。受け入れ条件は「1080p素材を取り込み、カットして、

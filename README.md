@@ -6,7 +6,7 @@ Premiere Pro の8割（YouTube投稿レベル）を目指す、無料の自作�
 AviUtl のように落ちて作業を失うことがないよう、自動保存とクラッシュ復旧、
 書き出しの別プロセス実行（エンコーダが落ちても編集画面は生き残る）を最初から入れています。
 
-## 機能（v0.1.0 / Phase 1）
+## 機能（v0.1.1 / Phase 1）
 
 - 素材の取り込み（mp4 / mov / mkv / webm / avi、mp3 / wav 等の音声、png / jpg 等の画像）
 - タイムライン編集: 配置・分割（Sキー）・トリム・移動（ドラッグ、別トラック移動可）・削除・リップル削除
@@ -20,7 +20,7 @@ AviUtl のように落ちて作業を失うことがないよう、自動保存�
 
 ## 使い方
 
-1. 下記の手順で FFmpeg を用意する
+1. リリースzipを解凍する（FFmpeg同梱のため、別途用意は不要）
 2. `video-edit-studio.exe` を起動する
 3. 「素材追加」から動画・音声・画像を取り込む
 4. 素材一覧の「追加」でタイムラインに置く。ドラッグで移動、Sキーで再生ヘッド位置で分割
@@ -29,15 +29,13 @@ AviUtl のように落ちて作業を失うことがないよう、自動保存�
 ショートカット: Space=再生/停止、S=分割、Delete=削除、Shift+Delete=リップル削除、
 Ctrl+Z=元に戻す、Ctrl+Y / Ctrl+Shift+Z=やり直す、Ctrl+S=保存。
 
-## FFmpeg の入手と配置
+## FFmpeg について
 
-本ソフトはデコード/エンコードに FFmpeg を使います（同梱していません）。
+本ソフトはデコード/エンコードに FFmpeg を使います。Windows版リリースzipには
+`ffmpeg.exe` / `ffprobe.exe` を同梱しているため、解凍するだけで使えます。
 
-1. [FFmpeg 公式サイト](https://ffmpeg.org/download.html) から Windows 向けビルドを入手する
-   （例: gyan.dev の release essentials ビルド）
-2. 解凍して `ffmpeg.exe` と `ffprobe.exe` を、`video-edit-studio.exe` と同じフォルダに置く
-3. または、FFmpeg を PATH の通った場所にインストールしてもよい
-
+検索順は、exeと同じフォルダ → exeフォルダ内の `ffmpeg` サブフォルダ → PATH です。
+自前のFFmpegを使いたい場合は、同梱ファイルを置き換えるか削除してください。
 見つからない場合は、起動時に画面上部へその旨を表示します。
 
 ## 既知の制限（v0.1.0）
@@ -71,4 +69,8 @@ cargo build --release # リリースビルド
 
 MIT License（LICENSE ファイル参照）。
 
-FFmpeg は本ソフトに同梱しておらず、利用者が別途入手します。FFmpeg 自体のライセンス（LGPL/GPL、ビルドにより異なる）に従ってください。
+Windows版リリースzipに同梱する FFmpeg（BtbN/FFmpeg-Builds の GPL ビルド）は
+GNU GPL v3 のもとで配布されます。ライセンス本文は zip 内の `FFMPEG-LICENSE.txt`、
+ソースコードは [FFmpeg公式](https://ffmpeg.org/download.html) および
+[FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) から入手できます。
+本ソフト本体は FFmpeg を別プロセスとして呼び出すのみで、MIT License のままです。

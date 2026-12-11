@@ -23,13 +23,14 @@ fn find_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-/// Search order: the folder containing this executable (the recommended
-/// place to drop ffmpeg.exe/ffprobe.exe), then PATH.
+/// Search order: the folder containing this executable (where the release
+/// zip bundles ffmpeg.exe/ffprobe.exe), its `ffmpeg` subfolder, then PATH.
 pub fn find_tools() -> Result<FfmpegTools, MediaError> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("ffmpeg"));
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
