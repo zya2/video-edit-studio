@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.2 - 2026-12-11
+
+- 同梱FFmpegを共有DLL版（gpl-shared）に切り替え、リリースzipを軽量化
+
 ## v0.1.1 - 2026-12-11
 
 - Windows版リリースzipに FFmpeg（ffmpeg.exe / ffprobe.exe、GPL v3）を同梱。解凍するだけで使えるようになった
