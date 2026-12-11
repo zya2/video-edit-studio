@@ -72,6 +72,63 @@ fn graph_has_base_overlay_and_mix() {
 }
 
 #[test]
+fn preview_video_plan_seeks_and_scales() {
+    // t0=5: V1 clip (0..10, source 5..15) is mid-clip, so the input
+    // seek must be 5 + 5 = 10 and the remaining length 5. The V2
+    // overlay (3..7) has 2s left starting immediately.
+    let plan = build_preview_video_plan(&sample_project(), 5.0, PreviewScale::Half).unwrap();
+    assert_eq!((plan.width, plan.height), (960, 540));
+    assert_eq!(plan.fps, 30.0);
+    assert!((plan.duration - 5.0).abs() < 1e-9);
+    assert_eq!(plan.inputs.len(), 2);
+    assert!((plan.inputs[0].seek - 10.0).abs() < 1e-9, "seek {}", plan.inputs[0].seek);
+    assert!((plan.inputs[1].seek - 2.0).abs() < 1e-9, "seek {}", plan.inputs[1].seek);
+    let g = &plan.filter_complex;
+    assert!(g.contains("color=c=black:s=960x540"), "{g}");
+    assert!(g.contains("trim=start=0:end=5"), "{g}");
+    assert!(g.contains("enable='between(t,0,2)'"), "{g}");
+    assert!(g.contains("format=rgba[vout]"), "{g}");
+}
+
+#[test]
+fn preview_video_plan_full_scale_and_fps_cap() {
+    let mut project = sample_project();
+    project.fps = 120.0;
+    let plan = build_preview_video_plan(&project, 0.0, PreviewScale::Full).unwrap();
+    assert_eq!((plan.width, plan.height), (1920, 1080));
+    assert_eq!(plan.fps, 60.0, "preview fps is capped at 60");
+}
+
+#[test]
+fn preview_audio_plan_mixes_from_t0() {
+    // t0=5: A1 music (2..10) contributes from rel 0 with 5s left; the
+    // V1 clip audio (0..10) also contributes. Both seek into source.
+    let plan = build_preview_audio_plan(&sample_project(), 5.0, 48000).unwrap();
+    assert_eq!(plan.sample_rate, 48000);
+    assert!((plan.duration - 5.0).abs() < 1e-9);
+    assert_eq!(plan.inputs.len(), 2);
+    let g = &plan.filter_complex;
+    assert!(g.contains("aresample=48000"), "{g}");
+    assert!(g.contains("amix=inputs=2"), "{g}");
+    assert!(g.contains("[aout]"), "{g}");
+    // Music clip: source_in 0 + (5-2) = 3.
+    assert!(plan.inputs.iter().any(|i| (i.seek - 3.0).abs() < 1e-9));
+}
+
+#[test]
+fn preview_plans_handle_empty_tail() {
+    // Past every clip: video falls back to a lavfi black source and
+    // audio to lavfi silence, both still producing a stream.
+    let v = build_preview_video_plan(&sample_project(), 10.0, PreviewScale::Quarter).unwrap();
+    assert_eq!(v.inputs.len(), 1);
+    assert!(v.inputs[0].lavfi.is_some());
+    let a = build_preview_audio_plan(&sample_project(), 10.0, 44100).unwrap();
+    assert_eq!(a.inputs.len(), 1);
+    assert!(a.inputs[0].lavfi.is_some());
+    assert!(a.filter_complex.contains("atrim=end=0"), "{}", a.filter_complex);
+}
+
+#[test]
 fn silent_project_gets_silence() {
     let mut editor = Editor::new(Project::new("t", 1280, 720, 30.0));
     let img = editor.add_media("p.png", MediaKind::Image, 0.0, 800, 600, 0.0, false);

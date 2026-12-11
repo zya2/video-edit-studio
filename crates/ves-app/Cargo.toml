@@ -15,5 +15,6 @@ ves-core = { path = "../ves-core" }
 ves-media = { path = "../ves-media" }
 eframe = "0.29"
 rfd = "0.14"
+cpal = "0.15"
 serde.workspace = true
 serde_json.workspace = true

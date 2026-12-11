@@ -2,7 +2,6 @@
 //! ffmpeg/ffprobe are not available.
 
 use std::path::PathBuf;
-use std::process::Command;
 use ves_core::*;
 use ves_media::*;
 
@@ -150,7 +149,8 @@ fn export_cut_overlay_and_audio() {
     assert!(peaks.iter().any(|p| *p > 0.05), "audio should not be silent");
 
     // Sanity: raw ffprobe stream listing shows one video + one audio.
-    let probe_out = Command::new(&tools.ffprobe)
+    let probe_out = tools
+        .ffprobe_command()
         .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
         .arg(&out_path)
         .output()

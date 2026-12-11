@@ -44,13 +44,29 @@ pub fn find_tools() -> Result<FfmpegTools, MediaError> {
     }
 }
 
+/// Suppresses the console window Windows would otherwise open for a
+/// child process spawned from a GUI app. Without CREATE_NO_WINDOW every
+/// ffmpeg/ffprobe spawn flashes a CMD window on screen.
+fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 impl FfmpegTools {
     pub fn ffmpeg_command(&self) -> Command {
-        Command::new(&self.ffmpeg)
+        let mut cmd = Command::new(&self.ffmpeg);
+        no_window(&mut cmd);
+        cmd
     }
 
     pub fn ffprobe_command(&self) -> Command {
-        Command::new(&self.ffprobe)
+        let mut cmd = Command::new(&self.ffprobe);
+        no_window(&mut cmd);
+        cmd
     }
 }
 

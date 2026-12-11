@@ -6,6 +6,7 @@
 
 pub mod export;
 pub mod frame;
+pub mod preview;
 pub mod tools;
 
 pub use export::{
@@ -13,6 +14,10 @@ pub use export::{
     ExportPlan, ExportReport, ENCODER_PREFERENCE,
 };
 pub use frame::{extract_frame, peaks_from_f32le, waveform_peaks, Frame};
+pub use preview::{
+    build_preview_audio_plan, build_preview_video_plan, AudioShared, PreviewAudio,
+    PreviewAudioPlan, PreviewEngine, PreviewInput, PreviewScale, PreviewVideoPlan,
+};
 pub use tools::{find_tools, parse_probe_json, probe_media, FfmpegTools, MediaInfo};
 
 #[derive(Debug, Clone, PartialEq)]
