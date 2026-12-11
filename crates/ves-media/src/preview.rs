@@ -17,29 +17,24 @@
 //! Seeking is a restart: kill the processes, start new ones at the
 //! new `t0` (each input gets an input-side `-ss` fast seek).
 
+use crate::expr::num;
 use crate::frame::Frame;
+use crate::graph::{
+    audio_filters, audio_track_active, clip_window, video_filters, video_track_active,
+    video_track_audio_active, AudioChainParams, VideoChainParams,
+};
+use crate::text::{ensure_text_renders, text_render, TextRender};
 use crate::tools::FfmpegTools;
 use crate::MediaError;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use ves_core::{MediaId, MediaKind, Project, TrackKind};
-
-/// Formats a number for the filter graph without float noise.
-fn num(v: f64) -> String {
-    let s = format!("{v:.6}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() || s == "-" {
-        "0".to_string()
-    } else {
-        s.to_string()
-    }
-}
 
 /// Preview resolution relative to the project size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +98,8 @@ pub struct PreviewVideoPlan {
     pub t0: f64,
     /// Seconds of timeline covered (`project.duration() - t0`).
     pub duration: f64,
+    /// Telop PNGs referenced by the graph (rendered at engine start).
+    pub text_renders: Vec<TextRender>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,30 +111,55 @@ pub struct PreviewAudioPlan {
     pub duration: f64,
 }
 
-struct ClipWindow {
-    /// Source offset to seek to (the source time at `max(start, t0)`).
+/// Per-clip preview window: where the seeked input starts and how
+/// much clone padding remains at the effective start.
+struct PreviewWindow {
+    /// Input-side `-ss` seek (source seconds).
     seek: f64,
-    /// Start relative to `t0`.
-    rel_start: f64,
-    /// Remaining clip length from `max(start, t0)`.
-    remaining: f64,
+    /// Effective display start on the timeline (`max(disp_start, t0)`).
+    eff_start: f64,
+    /// Source seconds to trim from the seeked input.
+    trim_end: f64,
+    pre_pad: f64,
+    post_pad: f64,
 }
 
-fn clip_window(clip: &ves_core::Clip, t0: f64) -> Option<ClipWindow> {
-    let eff_start = clip.timeline_start.max(t0);
-    let remaining = clip.timeline_end() - eff_start;
-    if remaining <= 1e-9 {
+fn preview_window(
+    window: &crate::graph::ClipWindow,
+    clip: &ves_core::Clip,
+    media_duration: Option<f64>,
+    t0: f64,
+) -> Option<PreviewWindow> {
+    let eff_start = window.disp_start.max(t0);
+    if eff_start >= window.disp_end - 1e-9 {
         return None;
     }
-    Some(ClipWindow {
-        seek: clip.source_in + (eff_start - clip.timeline_start),
-        rel_start: eff_start - t0,
-        remaining,
+    let speed = clip.speed;
+    let src_at_eff = clip.source_in + (eff_start - clip.timeline_start) * speed;
+    let seek = src_at_eff.max(0.0);
+    let pre_pad = if src_at_eff < 0.0 {
+        -src_at_eff / speed
+    } else {
+        0.0
+    };
+    let src_end_needed = clip.source_in + (window.disp_end - clip.timeline_start) * speed;
+    let src_avail_end = match media_duration {
+        Some(d) => src_end_needed.min(d),
+        None => src_end_needed,
+    };
+    Some(PreviewWindow {
+        seek,
+        eff_start,
+        trim_end: (src_avail_end - seek).max(0.0),
+        pre_pad,
+        post_pad: (src_end_needed - src_avail_end) / speed,
     })
 }
 
 /// Builds the preview video graph. Pure (no process execution) so the
-/// graph can be unit-tested.
+/// graph can be unit-tested. The graph runs on filter time
+/// `timeline - t0`; keyframe/transition expressions are generated
+/// with `origin = t0` so they stay aligned after seeks.
 pub fn build_preview_video_plan(
     project: &Project,
     t0: f64,
@@ -151,8 +173,10 @@ pub fn build_preview_video_plan(
     let duration = (total - t0).max(0.0);
     let (w, h) = scaled_size(project, scale);
     let fps = preview_fps(project);
+    let px_factor = w as f64 / project.width.max(1) as f64;
 
     let mut inputs: Vec<PreviewInput> = Vec::new();
+    let mut text_renders: Vec<TextRender> = Vec::new();
     let mut filters: Vec<String> = Vec::new();
     filters.push(format!(
         "color=c=black:s={w}x{h}:r={}:d={}[base]",
@@ -163,41 +187,84 @@ pub fn build_preview_video_plan(
     let mut overlay_prev = "base".to_string();
     let mut video_count = 0usize;
     for track in &project.tracks {
-        if track.kind != TrackKind::Video || track.hidden {
+        if track.kind != TrackKind::Video || !video_track_active(project, track) {
             continue;
         }
         for clip in &track.clips {
-            let Some(win) = clip_window(clip, t0) else {
+            let (media_duration, src_w, src_h) = if clip.is_text() {
+                (None, project.width, project.height)
+            } else {
+                let media = project
+                    .media(clip.media_id().unwrap())
+                    .ok_or(MediaError::EmptyProject)?;
+                let dur = if media.kind == MediaKind::Image {
+                    None
+                } else {
+                    Some(media.duration)
+                };
+                (dur, media.width, media.height)
+            };
+            let window = clip_window(project, track, clip, media_duration);
+            let Some(win) = preview_window(&window, clip, media_duration, t0) else {
                 continue;
             };
-            let media = project
-                .media(clip.media_id)
-                .ok_or(MediaError::EmptyProject)?;
             let idx = inputs.len();
-            inputs.push(PreviewInput {
-                media_id: clip.media_id,
-                path: PathBuf::from(&media.path),
-                seek: win.seek,
-                loop_image: media.kind == MediaKind::Image,
-                lavfi: None,
-            });
-            let label = format!("v{video_count}");
-            let opacity = if clip.opacity < 1.0 {
-                format!(",colorchannelmixer=aa={}", num(clip.opacity))
+            if let Some(props) = clip.text_props() {
+                let render = text_render(props, project.width, project.height);
+                inputs.push(PreviewInput {
+                    media_id: MediaId(0),
+                    path: render.path.clone(),
+                    seek: 0.0,
+                    loop_image: true,
+                    lavfi: None,
+                });
+                if !text_renders.iter().any(|r| r.path == render.path) {
+                    text_renders.push(render);
+                }
             } else {
-                String::new()
+                let media_id = clip.media_id().unwrap();
+                let media = project.media(media_id).unwrap();
+                inputs.push(PreviewInput {
+                    media_id,
+                    path: PathBuf::from(&media.path),
+                    seek: win.seek,
+                    loop_image: media.kind == MediaKind::Image,
+                    lavfi: None,
+                });
+            }
+            let label = format!("v{video_count}");
+            let (statements, overlay) = video_filters(
+                &VideoChainParams {
+                    project,
+                    clip,
+                    window: &window,
+                    canvas_w: w,
+                    canvas_h: h,
+                    px_factor,
+                    fps,
+                    origin: t0,
+                    trim_start: 0.0,
+                    trim_end: win.trim_end,
+                    eff_start: win.eff_start,
+                    pre_pad: win.pre_pad,
+                    post_pad: win.post_pad,
+                    src_w,
+                    src_h,
+                },
+                &format!("{idx}:v"),
+                &label,
+            );
+            filters.extend(statements);
+            let out_label = format!("ov{video_count}");
+            let (x, y) = if overlay.x == "0" && overlay.y == "0" {
+                ("0".to_string(), "0".to_string())
+            } else {
+                (format!("'{}'", overlay.x), format!("'{}'", overlay.y))
             };
             filters.push(format!(
-                "[{idx}:v]trim=start=0:end={},setpts=PTS-STARTPTS+{}/TB,fps={},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuva420p{opacity}[{label}]",
-                num(win.remaining),
-                num(win.rel_start),
-                num(fps),
-            ));
-            let out_label = format!("ov{video_count}");
-            filters.push(format!(
-                "[{overlay_prev}][{label}]overlay=0:0:enable='between(t,{},{})':eof_action=pass[{out_label}]",
-                num(win.rel_start),
-                num(win.rel_start + win.remaining),
+                "[{overlay_prev}][{label}]overlay={x}:{y}:enable='between(t,{},{})':eof_action=pass[{out_label}]",
+                num(overlay.enable_start),
+                num(overlay.enable_end),
             ));
             overlay_prev = out_label;
             video_count += 1;
@@ -232,18 +299,14 @@ pub fn build_preview_video_plan(
         fps,
         t0,
         duration,
+        text_renders,
     })
 }
 
-struct AudioWindow {
-    input: usize,
-    rel_start: f64,
-    remaining: f64,
-    volume: f64,
-}
-
 /// Builds the preview audio graph (stereo s16le at `sample_rate`).
-/// Pure (no process execution).
+/// Pure (no process execution). Fades and transition crossfades are
+/// folded into the volume expression (see [`crate::graph`]) so a seek
+/// landing mid-fade still produces the right gain.
 pub fn build_preview_audio_plan(
     project: &Project,
     t0: f64,
@@ -257,38 +320,60 @@ pub fn build_preview_audio_plan(
     let duration = (total - t0).max(0.0);
 
     let mut inputs: Vec<PreviewInput> = Vec::new();
-    let mut contribs: Vec<AudioWindow> = Vec::new();
+    let mut contribs: Vec<String> = Vec::new();
     for track in &project.tracks {
-        if track.muted {
-            continue;
-        }
-        if track.kind == TrackKind::Video && track.hidden {
+        let active = match track.kind {
+            TrackKind::Video => video_track_audio_active(project, track),
+            TrackKind::Audio => audio_track_active(project, track),
+        };
+        if !active {
             continue;
         }
         for clip in &track.clips {
-            let Some(media) = project.media(clip.media_id) else {
+            let Some(media_id) = clip.media_id() else {
+                continue;
+            };
+            let Some(media) = project.media(media_id) else {
                 continue;
             };
             if !media.has_audio {
                 continue;
             }
-            let Some(win) = clip_window(clip, t0) else {
+            let media_duration = if media.kind == MediaKind::Image {
+                None
+            } else {
+                Some(media.duration)
+            };
+            let window = clip_window(project, track, clip, media_duration);
+            let Some(win) = preview_window(&window, clip, media_duration, t0) else {
                 continue;
             };
             let idx = inputs.len();
             inputs.push(PreviewInput {
-                media_id: clip.media_id,
+                media_id,
                 path: PathBuf::from(&media.path),
                 seek: win.seek,
                 loop_image: false,
                 lavfi: None,
             });
-            contribs.push(AudioWindow {
-                input: idx,
-                rel_start: win.rel_start,
-                remaining: win.remaining,
-                volume: clip.volume,
-            });
+            let label = format!("a{}", contribs.len());
+            contribs.push(audio_filters(
+                &AudioChainParams {
+                    track,
+                    clip,
+                    window: &window,
+                    sample_rate,
+                    trim_start: 0.0,
+                    trim_end: win.trim_end,
+                    eff_start: win.eff_start,
+                    pre_pad: win.pre_pad,
+                    post_pad: win.post_pad,
+                    delay: win.eff_start - t0,
+                    preview: true,
+                },
+                &format!("{idx}:a"),
+                &label,
+            ));
         }
     }
 
@@ -304,24 +389,12 @@ pub fn build_preview_audio_plan(
         });
         format!("[0:a]atrim=end={}[aout]", num(duration))
     } else {
-        let mut filters: Vec<String> = Vec::new();
-        let mut labels = Vec::new();
-        for (i, a) in contribs.iter().enumerate() {
-            let label = format!("a{i}");
-            filters.push(format!(
-                "[{}:a]atrim=start=0:end={},asetpts=PTS-STARTPTS,aresample={},volume={},adelay={}:all=1[{label}]",
-                a.input,
-                num(a.remaining),
-                sample_rate,
-                num(a.volume),
-                (a.rel_start * 1000.0).round() as u64,
-            ));
-            labels.push(format!("[{label}]"));
-        }
+        let mut filters: Vec<String> = contribs;
+        let labels: Vec<String> = (0..filters.len()).map(|i| format!("[a{i}]")).collect();
         filters.push(format!(
             "{}amix=inputs={}:duration=longest:normalize=0,apad,atrim=end={}[aout]",
             labels.join(""),
-            contribs.len(),
+            labels.len(),
             num(duration)
         ));
         filters.join(";")
@@ -402,6 +475,7 @@ impl PreviewEngine {
         scale: PreviewScale,
     ) -> Result<PreviewEngine, MediaError> {
         let plan = build_preview_video_plan(project, t0, scale)?;
+        ensure_text_renders(tools, &plan.text_renders)?;
         let mut cmd = tools.ffmpeg_command();
         cmd.args(["-v", "error", "-nostdin"]);
         add_inputs(&mut cmd, &plan.inputs);
@@ -414,9 +488,7 @@ impl PreviewEngine {
             .arg("pipe:1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| MediaError::Io(e.to_string()))?;
+        let mut child = cmd.spawn().map_err(|e| MediaError::Io(e.to_string()))?;
         let stderr_tail = spawn_stderr_drain(&mut child);
         let mut stdout = child
             .stdout
@@ -424,8 +496,7 @@ impl PreviewEngine {
             .ok_or_else(|| MediaError::Io("ffmpegのstdoutを開けませんでした".into()))?;
 
         let frame_bytes = (plan.width * plan.height * 4) as usize;
-        let (tx, rx): (SyncSender<(f64, Vec<u8>)>, Receiver<(f64, Vec<u8>)>) =
-            sync_channel(3);
+        let (tx, rx): (SyncSender<(f64, Vec<u8>)>, Receiver<(f64, Vec<u8>)>) = sync_channel(3);
         let (fps, start_t0) = (plan.fps, plan.t0);
         let reader = std::thread::spawn(move || {
             let mut index: u64 = 0;
@@ -528,6 +599,9 @@ impl Drop for PreviewEngine {
 pub struct AudioShared {
     ring: Mutex<VecDeque<i16>>,
     consumed_frames: AtomicU64,
+    /// Most recent peak level (0.0..=1.0) as f32 bits; the UI decays
+    /// it for meter display.
+    peak_bits: AtomicU32,
     gate_open: AtomicBool,
     finished: AtomicBool,
     pub sample_rate: u32,
@@ -540,6 +614,7 @@ impl AudioShared {
         AudioShared {
             ring: Mutex::new(VecDeque::new()),
             consumed_frames: AtomicU64::new(0),
+            peak_bits: AtomicU32::new(0),
             gate_open: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             sample_rate,
@@ -566,6 +641,13 @@ impl AudioShared {
         self.consumed_frames.load(Ordering::Relaxed) as f64 / self.sample_rate as f64
     }
 
+    /// Peak absolute sample level (0.0..=1.0) of the most recently
+    /// filled audio block. Updated by `fill_i16`/`fill_f32`; callers
+    /// decay it between frames for a level meter.
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
+    }
+
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Relaxed)
     }
@@ -580,9 +662,7 @@ impl AudioShared {
             return;
         }
         if !self.gate_open.load(Ordering::Relaxed) {
-            if self.buffered_frames() >= (self.sample_rate / 4) as usize
-                || self.is_finished()
-            {
+            if self.buffered_frames() >= (self.sample_rate / 4) as usize || self.is_finished() {
                 self.gate_open.store(true, Ordering::Relaxed);
             } else {
                 out.fill(0);
@@ -610,6 +690,10 @@ impl AudioShared {
             }
         }
         drop(ring);
+        let peak = out
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max((*s as f32 / 32768.0).abs()));
+        self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
         self.consumed_frames
             .fetch_add(frames as u64, Ordering::Relaxed);
     }
@@ -668,9 +752,7 @@ impl PreviewAudio {
             .arg("pipe:1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| MediaError::Io(e.to_string()))?;
+        let mut child = cmd.spawn().map_err(|e| MediaError::Io(e.to_string()))?;
         let stderr_tail = spawn_stderr_drain(&mut child);
         let mut stdout = child
             .stdout

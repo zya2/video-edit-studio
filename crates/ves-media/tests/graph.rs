@@ -81,8 +81,16 @@ fn preview_video_plan_seeks_and_scales() {
     assert_eq!(plan.fps, 30.0);
     assert!((plan.duration - 5.0).abs() < 1e-9);
     assert_eq!(plan.inputs.len(), 2);
-    assert!((plan.inputs[0].seek - 10.0).abs() < 1e-9, "seek {}", plan.inputs[0].seek);
-    assert!((plan.inputs[1].seek - 2.0).abs() < 1e-9, "seek {}", plan.inputs[1].seek);
+    assert!(
+        (plan.inputs[0].seek - 10.0).abs() < 1e-9,
+        "seek {}",
+        plan.inputs[0].seek
+    );
+    assert!(
+        (plan.inputs[1].seek - 2.0).abs() < 1e-9,
+        "seek {}",
+        plan.inputs[1].seek
+    );
     let g = &plan.filter_complex;
     assert!(g.contains("color=c=black:s=960x540"), "{g}");
     assert!(g.contains("trim=start=0:end=5"), "{g}");
@@ -125,7 +133,11 @@ fn preview_plans_handle_empty_tail() {
     let a = build_preview_audio_plan(&sample_project(), 10.0, 44100).unwrap();
     assert_eq!(a.inputs.len(), 1);
     assert!(a.inputs[0].lavfi.is_some());
-    assert!(a.filter_complex.contains("atrim=end=0"), "{}", a.filter_complex);
+    assert!(
+        a.filter_complex.contains("atrim=end=0"),
+        "{}",
+        a.filter_complex
+    );
 }
 
 #[test]
@@ -145,7 +157,11 @@ fn silent_project_gets_silence() {
         )
         .unwrap();
     let plan = build_export_plan(&editor.project).unwrap();
-    assert!(plan.filter_complex.contains("anullsrc"), "{}", plan.filter_complex);
+    assert!(
+        plan.filter_complex.contains("anullsrc"),
+        "{}",
+        plan.filter_complex
+    );
     assert!(plan.inputs[0].loop_image);
 }
 
@@ -174,7 +190,10 @@ fn encoder_parsing_and_pick() {
     assert!(available.contains("libx264"));
     assert!(available.contains("h264_nvenc"));
     // NVENC preferred over libx264 when QSV is absent.
-    assert_eq!(pick_encoder(&available, None).as_deref(), Some("h264_nvenc"));
+    assert_eq!(
+        pick_encoder(&available, None).as_deref(),
+        Some("h264_nvenc")
+    );
     // Explicit request wins.
     assert_eq!(
         pick_encoder(&available, Some("libx264")).as_deref(),

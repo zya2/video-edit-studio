@@ -37,9 +37,21 @@ fn export_cut_overlay_and_audio() {
     generate(
         &tools,
         &[
-            "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=8",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=30:duration=8",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
         ],
         &a_path,
     );
@@ -48,9 +60,21 @@ fn export_cut_overlay_and_audio() {
     generate(
         &tools,
         &[
-            "-f", "lavfi", "-i", "color=c=red:size=1280x720:rate=30:duration=4",
-            "-f", "lavfi", "-i", "sine=frequency=880:duration=4",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:size=1280x720:rate=30:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
         ],
         &b_path,
     );
@@ -60,7 +84,11 @@ fn export_cut_overlay_and_audio() {
     assert_eq!(info_a.kind, MediaKind::Video);
     assert_eq!((info_a.width, info_a.height), (1920, 1080));
     assert!(info_a.has_audio);
-    assert!((info_a.duration - 8.0).abs() < 0.5, "duration {}", info_a.duration);
+    assert!(
+        (info_a.duration - 8.0).abs() < 0.5,
+        "duration {}",
+        info_a.duration
+    );
 
     // Build a project: cut A from 2s..7s on V1, overlay B at 1s..4s on
     // V2 at 50% opacity. Total timeline length 5s.
@@ -146,12 +174,22 @@ fn export_cut_overlay_and_audio() {
     assert_eq!(frame.rgba.len(), 320 * 180 * 4);
     let peaks = waveform_peaks(&tools, &out_path, 50).unwrap();
     assert_eq!(peaks.len(), 50);
-    assert!(peaks.iter().any(|p| *p > 0.05), "audio should not be silent");
+    assert!(
+        peaks.iter().any(|p| *p > 0.05),
+        "audio should not be silent"
+    );
 
     // Sanity: raw ffprobe stream listing shows one video + one audio.
     let probe_out = tools
         .ffprobe_command()
-        .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+        ])
         .arg(&out_path)
         .output()
         .unwrap();

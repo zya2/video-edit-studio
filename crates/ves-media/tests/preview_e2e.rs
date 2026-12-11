@@ -38,9 +38,21 @@ fn preview_engine_streams_frames_and_audio() {
     generate(
         &tools,
         &[
-            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=6",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
         ],
         &src,
     );
@@ -73,8 +85,7 @@ fn preview_engine_streams_frames_and_audio() {
 
     // --- video stream: play from t0=1.0 for 2 seconds of wall time ---
     let t0 = 1.0;
-    let mut engine =
-        PreviewEngine::start(&tools, &project, t0, PreviewScale::Half).unwrap();
+    let mut engine = PreviewEngine::start(&tools, &project, t0, PreviewScale::Half).unwrap();
     assert_eq!((engine.width, engine.height), (640, 360));
     let frame_bytes = 640 * 360 * 4;
 

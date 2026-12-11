@@ -179,7 +179,11 @@ pub fn parse_probe_json(text: &str) -> Result<MediaInfo, MediaError> {
 
     Ok(MediaInfo {
         kind,
-        duration: if kind == MediaKind::Image { 0.0 } else { duration },
+        duration: if kind == MediaKind::Image {
+            0.0
+        } else {
+            duration
+        },
         width,
         height,
         fps,

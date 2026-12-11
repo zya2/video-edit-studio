@@ -2,28 +2,30 @@
 //! and run it. The graph mirrors the timeline evaluation: a black base,
 //! video clips trimmed/shifted and overlaid in track order, audio
 //! clips trimmed/delayed and mixed, silence where there is no audio.
+//!
+//! Phase 2: keyframed transforms (position/scale/rotation/opacity),
+//! clip speed, effects, telop PNGs, transitions, audio fades,
+//! track volume/pan/solo and export cancellation are all reflected in
+//! the graph (see [`crate::graph`]).
 
+use crate::expr::num;
+use crate::graph::{
+    audio_filters, audio_track_active, clip_window, video_filters, video_track_active,
+    video_track_audio_active, AudioChainParams, VideoChainParams,
+};
+use crate::text::{ensure_text_renders, text_render, TextRender};
 use crate::tools::FfmpegTools;
 use crate::MediaError;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use ves_core::{MediaId, MediaKind, Project, TrackKind};
 
-/// Formats a number for the filter graph without float noise.
-fn num(v: f64) -> String {
-    let s = format!("{v:.6}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() || s == "-" {
-        "0".to_string()
-    } else {
-        s.to_string()
-    }
-}
-
 /// One ffmpeg input: a media file plus the extra args it needs
-/// (`-loop 1` for images).
+/// (`-loop 1` for images and telop PNGs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportInput {
     pub media_id: MediaId,
@@ -37,14 +39,10 @@ pub struct ExportPlan {
     pub inputs: Vec<ExportInput>,
     pub filter_complex: String,
     pub duration: f64,
-}
-
-struct AudioContribution {
-    input: usize,
-    source_in: f64,
-    source_out: f64,
-    delay_ms: u64,
-    volume: f64,
+    /// Telop PNGs referenced by the graph; rendered (or cache-hit) by
+    /// [`export_mp4`] before ffmpeg starts. Plan building itself is
+    /// pure — it only computes cache paths.
+    pub text_renders: Vec<TextRender>,
 }
 
 /// Builds the export plan. Pure (no process execution) so the graph can
@@ -56,10 +54,12 @@ pub fn build_export_plan(project: &Project) -> Result<ExportPlan, MediaError> {
     }
     let (w, h, fps) = (project.width, project.height, project.fps);
 
-    // Collect inputs: every media referenced by a visible clip.
     let mut inputs: Vec<ExportInput> = Vec::new();
     let mut input_index: HashMap<MediaId, usize> = HashMap::new();
-    let mut input_for = |project: &Project, media_id: MediaId, inputs: &mut Vec<ExportInput>| {
+    let mut text_input_index: HashMap<PathBuf, usize> = HashMap::new();
+    let mut text_renders: Vec<TextRender> = Vec::new();
+
+    let mut media_input = |media_id: MediaId, inputs: &mut Vec<ExportInput>| -> usize {
         if let Some(&idx) = input_index.get(&media_id) {
             return idx;
         }
@@ -81,73 +81,145 @@ pub fn build_export_plan(project: &Project) -> Result<ExportPlan, MediaError> {
         num(duration)
     ));
 
-    let mut audio: Vec<AudioContribution> = Vec::new();
+    let mut audio_filters_list: Vec<String> = Vec::new();
+    let mut audio_count = 0usize;
     let mut overlay_prev = "base".to_string();
     let mut video_count = 0usize;
 
     for track in &project.tracks {
         match track.kind {
             TrackKind::Video => {
-                if track.hidden {
+                if !video_track_active(project, track) {
                     continue;
                 }
                 for clip in &track.clips {
-                    let media = project
-                        .media(clip.media_id)
-                        .ok_or(MediaError::EmptyProject)?;
-                    let idx = input_for(project, clip.media_id, &mut inputs);
+                    let (idx, media_duration, src_w, src_h, has_audio) =
+                        if let Some(props) = clip.text_props() {
+                            let render = text_render(props, w, h);
+                            let idx = if let Some(&idx) = text_input_index.get(&render.path) {
+                                idx
+                            } else {
+                                let idx = inputs.len();
+                                inputs.push(ExportInput {
+                                    media_id: MediaId(0),
+                                    path: render.path.clone(),
+                                    loop_image: true,
+                                });
+                                text_input_index.insert(render.path.clone(), idx);
+                                text_renders.push(render);
+                                idx
+                            };
+                            (idx, None, w, h, false)
+                        } else {
+                            let media_id = clip.media_id().unwrap();
+                            let media = project.media(media_id).ok_or(MediaError::EmptyProject)?;
+                            let idx = media_input(media_id, &mut inputs);
+                            let dur = if media.kind == MediaKind::Image {
+                                None
+                            } else {
+                                Some(media.duration)
+                            };
+                            (idx, dur, media.width, media.height, media.has_audio)
+                        };
+                    let window = clip_window(project, track, clip, media_duration);
                     let label = format!("v{video_count}");
-                    let opacity = if clip.opacity < 1.0 {
-                        format!(",colorchannelmixer=aa={}", num(clip.opacity))
+                    let (statements, overlay) = video_filters(
+                        &VideoChainParams {
+                            project,
+                            clip,
+                            window: &window,
+                            canvas_w: w,
+                            canvas_h: h,
+                            px_factor: 1.0,
+                            fps,
+                            origin: 0.0,
+                            trim_start: window.src_trim_start,
+                            trim_end: window.src_trim_end,
+                            eff_start: window.disp_start,
+                            pre_pad: window.pre_pad,
+                            post_pad: window.post_pad,
+                            src_w,
+                            src_h,
+                        },
+                        &format!("{idx}:v"),
+                        &label,
+                    );
+                    filters.extend(statements);
+                    let out_label = format!("ov{video_count}");
+                    let (x, y) = if overlay.x == "0" && overlay.y == "0" {
+                        ("0".to_string(), "0".to_string())
                     } else {
-                        String::new()
+                        (format!("'{}'", overlay.x), format!("'{}'", overlay.y))
                     };
                     filters.push(format!(
-                        "[{idx}:v]trim=start={}:end={},setpts=PTS-STARTPTS+{}/TB,fps={},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuva420p{opacity}[{label}]",
-                        num(clip.source_in),
-                        num(clip.source_out()),
-                        num(clip.timeline_start),
-                        num(fps),
-                    ));
-                    let out_label = format!("ov{video_count}");
-                    filters.push(format!(
-                        "[{overlay_prev}][{label}]overlay=0:0:enable='between(t,{},{})':eof_action=pass[{out_label}]",
-                        num(clip.timeline_start),
-                        num(clip.timeline_end()),
+                        "[{overlay_prev}][{label}]overlay={x}:{y}:enable='between(t,{},{})':eof_action=pass[{out_label}]",
+                        num(overlay.enable_start),
+                        num(overlay.enable_end),
                     ));
                     overlay_prev = out_label;
                     video_count += 1;
 
-                    if media.has_audio && !track.muted {
-                        audio.push(AudioContribution {
-                            input: idx,
-                            source_in: clip.source_in,
-                            source_out: clip.source_out(),
-                            delay_ms: (clip.timeline_start * 1000.0).round() as u64,
-                            volume: clip.volume,
-                        });
+                    if has_audio && video_track_audio_active(project, track) {
+                        let alabel = format!("a{audio_count}");
+                        audio_filters_list.push(audio_filters(
+                            &AudioChainParams {
+                                track,
+                                clip,
+                                window: &window,
+                                sample_rate: 48000,
+                                trim_start: window.src_trim_start,
+                                trim_end: window.src_trim_end,
+                                eff_start: window.disp_start,
+                                pre_pad: window.pre_pad,
+                                post_pad: window.post_pad,
+                                delay: window.disp_start,
+                                preview: false,
+                            },
+                            &format!("{idx}:a"),
+                            &alabel,
+                        ));
+                        audio_count += 1;
                     }
                 }
             }
             TrackKind::Audio => {
-                if track.muted {
+                if !audio_track_active(project, track) {
                     continue;
                 }
                 for clip in &track.clips {
-                    let media = project
-                        .media(clip.media_id)
-                        .ok_or(MediaError::EmptyProject)?;
+                    let Some(media_id) = clip.media_id() else {
+                        continue;
+                    };
+                    let media = project.media(media_id).ok_or(MediaError::EmptyProject)?;
                     if !media.has_audio {
                         continue;
                     }
-                    let idx = input_for(project, clip.media_id, &mut inputs);
-                    audio.push(AudioContribution {
-                        input: idx,
-                        source_in: clip.source_in,
-                        source_out: clip.source_out(),
-                        delay_ms: (clip.timeline_start * 1000.0).round() as u64,
-                        volume: clip.volume,
-                    });
+                    let idx = media_input(media_id, &mut inputs);
+                    let media_duration = if media.kind == MediaKind::Image {
+                        None
+                    } else {
+                        Some(media.duration)
+                    };
+                    let window = clip_window(project, track, clip, media_duration);
+                    let alabel = format!("a{audio_count}");
+                    audio_filters_list.push(audio_filters(
+                        &AudioChainParams {
+                            track,
+                            clip,
+                            window: &window,
+                            sample_rate: 48000,
+                            trim_start: window.src_trim_start,
+                            trim_end: window.src_trim_end,
+                            eff_start: window.disp_start,
+                            pre_pad: window.pre_pad,
+                            post_pad: window.post_pad,
+                            delay: window.disp_start,
+                            preview: false,
+                        },
+                        &format!("{idx}:a"),
+                        &alabel,
+                    ));
+                    audio_count += 1;
                 }
             }
         }
@@ -155,29 +227,18 @@ pub fn build_export_plan(project: &Project) -> Result<ExportPlan, MediaError> {
 
     filters.push(format!("[{overlay_prev}]format=yuv420p[vout]"));
 
-    if audio.is_empty() {
+    if audio_count == 0 {
         filters.push(format!(
             "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=end={}[aout]",
             num(duration)
         ));
     } else {
-        let mut labels = Vec::new();
-        for (i, a) in audio.iter().enumerate() {
-            let label = format!("a{i}");
-            filters.push(format!(
-                "[{}:a]atrim=start={}:end={},asetpts=PTS-STARTPTS,aresample=48000,volume={},adelay={}:all=1[{label}]",
-                a.input,
-                num(a.source_in),
-                num(a.source_out),
-                num(a.volume),
-                a.delay_ms,
-            ));
-            labels.push(format!("[{label}]"));
-        }
+        filters.extend(audio_filters_list);
+        let labels: Vec<String> = (0..audio_count).map(|i| format!("[a{i}]")).collect();
         filters.push(format!(
             "{}amix=inputs={}:duration=longest:normalize=0,apad,atrim=end={}[aout]",
             labels.join(""),
-            audio.len(),
+            audio_count,
             num(duration)
         ));
     }
@@ -186,6 +247,7 @@ pub fn build_export_plan(project: &Project) -> Result<ExportPlan, MediaError> {
         inputs,
         filter_complex: filters.join(";"),
         duration,
+        text_renders,
     })
 }
 
@@ -249,6 +311,11 @@ pub struct ExportOptions {
     /// `None` = auto-select (QSV → NVENC → libx264).
     pub encoder: Option<String>,
     pub audio_bitrate_kbps: u32,
+    /// Cooperative cancellation: when set to `true`, the export kills
+    /// ffmpeg, deletes the partial output and returns
+    /// [`MediaError::Cancelled`]. Checked between progress updates and
+    /// before the CPU retry.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ExportOptions {
@@ -256,7 +323,17 @@ impl Default for ExportOptions {
         ExportOptions {
             encoder: None,
             audio_bitrate_kbps: 192,
+            cancel: None,
         }
+    }
+}
+
+impl ExportOptions {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
     }
 }
 
@@ -278,6 +355,9 @@ fn run_export_once(
     options: &ExportOptions,
     progress: &mut dyn FnMut(f64),
 ) -> Result<(), MediaError> {
+    if options.cancelled() {
+        return Err(MediaError::Cancelled);
+    }
     let mut cmd = tools.ffmpeg_command();
     cmd.args(["-y", "-hide_banner", "-nostats", "-progress", "pipe:1"]);
     for input in &plan.inputs {
@@ -301,9 +381,7 @@ fn run_export_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| MediaError::Io(e.to_string()))?;
+    let mut child = cmd.spawn().map_err(|e| MediaError::Io(e.to_string()))?;
 
     // Drain stderr in a thread so a chatty ffmpeg cannot deadlock us.
     let mut stderr_pipe = child.stderr.take().unwrap();
@@ -313,9 +391,15 @@ fn run_export_once(
         buf
     });
 
+    let mut cancelled = false;
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
+            if options.cancelled() {
+                cancelled = true;
+                let _ = child.kill();
+                break;
+            }
             let Ok(line) = line else { break };
             if let Some(value) = line.strip_prefix("out_time_ms=") {
                 if let Ok(ms) = value.trim().parse::<f64>() {
@@ -327,10 +411,14 @@ fn run_export_once(
         }
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| MediaError::Io(e.to_string()))?;
+    let status = child.wait().map_err(|e| MediaError::Io(e.to_string()))?;
     let stderr = stderr_thread.join().unwrap_or_default();
+    if cancelled || options.cancelled() {
+        // Remove the partial file so a cancelled export never leaves a
+        // truncated MP4 behind.
+        let _ = std::fs::remove_file(out_path);
+        return Err(MediaError::Cancelled);
+    }
     if status.success() {
         progress(1.0);
         Ok(())
@@ -343,7 +431,9 @@ fn run_export_once(
 
 /// Exports the project to an MP4 file. When a hardware encoder is
 /// selected but fails at runtime (driver/GPU problems), the export is
-/// retried once with libx264 and the report says so.
+/// retried once with libx264 and the report says so. Cancellation via
+/// [`ExportOptions::cancel`] kills ffmpeg, removes the partial output
+/// and returns [`MediaError::Cancelled`] (never retried).
 pub fn export_mp4(
     tools: &FfmpegTools,
     project: &Project,
@@ -352,6 +442,7 @@ pub fn export_mp4(
     progress: &mut dyn FnMut(f64),
 ) -> Result<ExportReport, MediaError> {
     let plan = build_export_plan(project)?;
+    ensure_text_renders(tools, &plan.text_renders)?;
     let available = list_encoders(tools)?;
     let encoder = pick_encoder(&available, options.encoder.as_deref()).ok_or_else(|| {
         MediaError::ExportFailed(
@@ -366,16 +457,15 @@ pub fn export_mp4(
             duration: plan.duration,
             output_path: out_path.to_path_buf(),
         }),
+        Err(MediaError::Cancelled) => Err(MediaError::Cancelled),
         Err(first_error) => {
+            if options.cancelled() {
+                let _ = std::fs::remove_file(out_path);
+                return Err(MediaError::Cancelled);
+            }
             if encoder != "libx264" && available.contains("libx264") {
                 run_export_once(
-                    tools,
-                    project,
-                    &plan,
-                    "libx264",
-                    out_path,
-                    options,
-                    progress,
+                    tools, project, &plan, "libx264", out_path, options, progress,
                 )?;
                 Ok(ExportReport {
                     encoder: "libx264".to_string(),
