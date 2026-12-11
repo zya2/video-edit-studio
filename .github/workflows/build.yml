@@ -15,8 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install FFmpeg (for the e2e export test)
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install FFmpeg and ALSA headers (e2e tests; cpal needs alsa.pc)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libasound2-dev pkg-config
       - name: Test
         run: cargo test
 
