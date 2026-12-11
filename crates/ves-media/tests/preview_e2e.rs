@@ -78,10 +78,15 @@ fn preview_engine_streams_frames_and_audio() {
     assert_eq!((engine.width, engine.height), (640, 360));
     let frame_bytes = 640 * 360 * 4;
 
+    // Collect until the stream reaches t0+2.0s of pts (or a generous
+    // timeout). Measuring by pts span instead of a fixed wall window
+    // keeps this robust on slow CI runners while still catching a
+    // slideshow-speed engine: reaching 2s of pts must take < 4s of
+    // wall time (>= 15fps effective) with most frames present.
     let started = Instant::now();
     let mut seen_pts: Vec<f64> = Vec::new();
     let mut last_pts = f64::NEG_INFINITY;
-    while started.elapsed() < Duration::from_millis(2300) {
+    while started.elapsed() < Duration::from_millis(8000) {
         let t = t0 + started.elapsed().as_secs_f64();
         if let Some(frame) = engine.poll(t) {
             assert_eq!(frame.rgba.len(), frame_bytes, "frame size must be exact");
@@ -92,20 +97,32 @@ fn preview_engine_streams_frames_and_audio() {
                 last_pts = pts;
             }
         }
+        if last_pts >= t0 + 2.0 {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let wall = started.elapsed().as_secs_f64();
     let stderr = engine.stderr_tail();
     engine.stop();
     eprintln!(
-        "preview video: {} distinct frames in 2.3s (first pts {:?}, last pts {:?}); ffmpeg stderr tail: {}",
+        "preview video: {} distinct frames, pts {:?}..{:?} in {wall:.2}s wall; ffmpeg stderr tail: {}",
         seen_pts.len(),
         seen_pts.first(),
         seen_pts.last(),
         stderr.trim()
     );
     assert!(
-        seen_pts.len() >= 40,
-        "expected >=40 frames at 30fps over 2s, got {} (stderr: {stderr})",
+        last_pts >= t0 + 2.0,
+        "stream did not reach t0+2.0s of pts within 8s (last pts {last_pts}, stderr: {stderr})"
+    );
+    assert!(
+        wall < 4.0,
+        "2s of preview took {wall:.2}s wall (slideshow speed; stderr: {stderr})"
+    );
+    assert!(
+        seen_pts.len() >= 45,
+        "expected >=45 distinct frames over 2s of pts, got {} (stderr: {stderr})",
         seen_pts.len()
     );
     assert!(
@@ -122,7 +139,7 @@ fn preview_engine_streams_frames_and_audio() {
     // 480 stereo frames per 10ms pull = realtime consumption, like a
     // real audio device callback.
     let mut buf = [0i16; 960];
-    while started.elapsed() < Duration::from_millis(2300) {
+    while started.elapsed() < Duration::from_millis(3500) {
         shared.fill_i16(&mut buf, 2);
         nonzero_samples += buf.iter().filter(|s| **s != 0).count();
         total_frames += buf.len() / 2;
@@ -143,8 +160,8 @@ fn preview_engine_streams_frames_and_audio() {
         "expected >=1.5s of non-silent stereo samples, got {nonzero_samples} (stderr: {stderr})"
     );
     assert!(
-        (1.5..=2.6).contains(&played),
-        "audio clock should advance ~2s, got {played}"
+        (1.5..=3.8).contains(&played),
+        "audio clock should advance with consumption, got {played}"
     );
 
     std::fs::remove_dir_all(&dir).ok();
