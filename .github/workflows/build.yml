@@ -34,11 +34,12 @@ jobs:
           Copy-Item target/release/video-edit-studio.exe dist/
           Copy-Item README.md dist/
           Copy-Item LICENSE dist/
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip" -OutFile ffmpeg.zip
           Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-extract -Force
           $bin = Get-ChildItem -Path ffmpeg-extract -Recurse -Directory -Filter bin | Select-Object -First 1
           Copy-Item (Join-Path $bin.FullName "ffmpeg.exe") dist/
           Copy-Item (Join-Path $bin.FullName "ffprobe.exe") dist/
+          Copy-Item (Join-Path $bin.FullName "*.dll") dist/
           $lic = Get-ChildItem -Path ffmpeg-extract -Recurse -File -Filter "LICENSE.txt" | Select-Object -First 1
           if ($lic) { Copy-Item $lic.FullName dist/FFMPEG-LICENSE.txt } else { Invoke-WebRequest -Uri "https://www.gnu.org/licenses/gpl-3.0.txt" -OutFile dist/FFMPEG-LICENSE.txt }
           & dist/ffmpeg.exe -version | Select-Object -First 1
