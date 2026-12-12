@@ -1,7 +1,9 @@
 //! In-process telop text renderer (Phase 5).
 //!
 //! Replaces the ffmpeg `drawtext` pipeline: fontdb enumerates system
-//! fonts, ab_glyph rasterises glyph coverage, and this module does
+//! fonts plus plugin fonts from the `fonts/` folder next to the
+//! executable (see [`plugin_font_dirs`]; v0.6.0 font-pack support),
+//! ab_glyph rasterises glyph coverage, and this module does
 //! layout (measured wrapping with kinsoku, tracking, line spacing,
 //! alignment, vertical writing, ruby), styling (gradient fill,
 //! multi-layer outlines via distance-transform dilation, blurred
@@ -22,8 +24,10 @@
 
 use crate::MediaError;
 use ab_glyph::{point, Font, FontVec, ScaleFont};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use ves_core::{TextAlign, TextAnimKind, TextProps};
 
 /// Japanese-preferred fallback families, in order, used when
@@ -128,24 +132,276 @@ impl LoadedFace {
     }
 }
 
+/// One font family for the UI picker. `plugin` marks families that
+/// come from a plugin `fonts/` folder (shown with a ★ and grouped
+/// first); `name` is always the real family name that gets saved
+/// into the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFamilyInfo {
+    pub name: String,
+    pub plugin: bool,
+}
+
+/// What a font (re)load found in the plugin folders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontReloadReport {
+    /// Plugin folders that were scanned, in priority order.
+    pub dirs: Vec<PathBuf>,
+    /// `.ttf` / `.otf` / `.ttc` files found under `dirs`.
+    pub scanned_files: usize,
+    /// Of those, files that yielded at least one usable face
+    /// (broken / empty files are skipped, never fatal).
+    pub loaded_files: usize,
+    /// Faces registered from plugin files (a `.ttc` has several).
+    pub plugin_faces: usize,
+    /// Distinct primary family names among the plugin faces.
+    pub plugin_families: usize,
+}
+
+/// Plugin font folders, in priority order (earlier wins when two
+/// folders provide the same family):
+///
+/// 1. `$VES_FONTS_DIR` when set — the folder itself is scanned
+///    (font files directly inside it count); for tests/screenshots.
+/// 2. `fonts/` next to the executable — the normal font-pack
+///    location: unzip a pack and drop its `fonts` folder beside
+///    the exe.
+/// 3. `fonts/` under the current directory — development runs.
+///
+/// The same folder reached two ways (exe dir == cwd, symlinks, …)
+/// is listed once. Missing folders are fine; they scan as empty.
+pub(crate) fn plugin_font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(env_dir) = std::env::var_os("VES_FONTS_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(env_dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("fonts"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("fonts"));
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    dirs.retain(|dir| seen.insert(dedupe_key(dir)));
+    dirs
+}
+
+/// The primary plugin folder — the one the "fontsフォルダを開く"
+/// button creates/opens (`$VES_FONTS_DIR` when set, else `fonts/`
+/// next to the executable).
+pub(crate) fn fonts_dir() -> PathBuf {
+    plugin_font_dirs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("fonts"))
+}
+
+/// Canonical form for duplicate detection, tolerating a not-yet
+/// existing final component (canonicalise the parent instead).
+fn dedupe_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|canon| canon.join(name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Recursive scan for plugin font files (`.ttf` / `.otf` / `.ttc`,
+/// case-insensitive) under `dirs`. Deterministic order: folders in
+/// the given priority order, entries sorted within each folder.
+/// The same file reached twice (duplicate folders, symlinks) is
+/// returned once. Unreadable / missing folders and entries are
+/// skipped; symlink loops and pathological trees are bounded by a
+/// visited-folder set, a depth cap and a file cap, so a stray
+/// `fonts` folder can never hang startup.
+pub(crate) fn collect_plugin_font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 32;
+    const MAX_FILES: usize = 16_384;
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+        seen_files: &mut HashSet<PathBuf>,
+        seen_dirs: &mut HashSet<PathBuf>,
+    ) {
+        if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+            return;
+        }
+        if !seen_dirs.insert(dedupe_key(dir)) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        for path in paths {
+            if out.len() >= MAX_FILES {
+                return;
+            }
+            // `metadata` follows symlinks; broken links are skipped.
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&path, depth + 1, out, seen_files, seen_dirs);
+            } else if meta.is_file() {
+                let is_font = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("ttf")
+                            || ext.eq_ignore_ascii_case("otf")
+                            || ext.eq_ignore_ascii_case("ttc")
+                    });
+                if is_font && seen_files.insert(dedupe_key(&path)) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen_files = HashSet::new();
+    let mut seen_dirs = HashSet::new();
+    for dir in dirs {
+        walk(dir, 0, &mut out, &mut seen_files, &mut seen_dirs);
+    }
+    out
+}
+
 struct FontDb {
     db: fontdb::Database,
     faces: Mutex<HashMap<fontdb::ID, Option<Arc<LoadedFace>>>>,
+    /// Faces that came from plugin folders.
+    plugin_ids: HashSet<fontdb::ID>,
+    dirs: Vec<PathBuf>,
+    scanned_files: usize,
+    loaded_files: usize,
 }
 
-fn font_db() -> &'static FontDb {
-    static DB: OnceLock<FontDb> = OnceLock::new();
-    DB.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        FontDb {
-            db,
-            faces: Mutex::new(HashMap::new()),
+/// Builds a font DB: plugin fonts first (so a font pack wins over
+/// a same-named system family), then system fonts. Broken plugin
+/// files are skipped — fontdb already ignores unparseable faces,
+/// and the `catch_unwind` belt keeps even a parser panic on a
+/// malformed file from taking the app down.
+fn build_font_db(load_system: bool, dirs: &[PathBuf]) -> FontDb {
+    let files = collect_plugin_font_files(dirs);
+    let mut db = fontdb::Database::new();
+    let mut plugin_ids = HashSet::new();
+    let mut loaded_files = 0usize;
+    for file in &files {
+        let source = fontdb::Source::File(file.clone());
+        let ids =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.load_font_source(source)));
+        if let Ok(ids) = ids {
+            if !ids.is_empty() {
+                loaded_files += 1;
+                plugin_ids.extend(ids);
+            }
         }
-    })
+    }
+    if load_system {
+        db.load_system_fonts();
+    }
+    FontDb {
+        db,
+        faces: Mutex::new(HashMap::new()),
+        plugin_ids,
+        dirs: dirs.to_vec(),
+        scanned_files: files.len(),
+        loaded_files,
+    }
+}
+
+/// The live font DB cell, swapped wholesale on reload. Renders in
+/// flight keep the `Arc` they started with.
+fn font_db_cell() -> &'static RwLock<Arc<FontDb>> {
+    static DB: OnceLock<RwLock<Arc<FontDb>>> = OnceLock::new();
+    DB.get_or_init(|| RwLock::new(Arc::new(build_font_db(true, &plugin_font_dirs()))))
+}
+
+fn font_db() -> Arc<FontDb> {
+    font_db_cell()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Bumped on every reload; part of the telop PNG cache key (see
+/// `crate::text`), so cached renders from the old font set are
+/// never reused after fonts are added/removed/replaced.
+static FONT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn font_generation() -> u64 {
+    FONT_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Rebuilds the font DB from the plugin folders + system fonts
+/// without restarting, and invalidates telop PNG caches via the
+/// generation counter.
+pub(crate) fn reload_font_db() -> FontReloadReport {
+    let fresh = Arc::new(build_font_db(true, &plugin_font_dirs()));
+    let report = fresh.report();
+    *font_db_cell()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
+    FONT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    report
 }
 
 impl FontDb {
+    fn report(&self) -> FontReloadReport {
+        FontReloadReport {
+            dirs: self.dirs.clone(),
+            scanned_files: self.scanned_files,
+            loaded_files: self.loaded_files,
+            plugin_faces: self.plugin_ids.len(),
+            plugin_families: self
+                .families_detailed()
+                .iter()
+                .filter(|family| family.plugin)
+                .count(),
+        }
+    }
+
+    /// All families (primary name per face), deduplicated, plugin
+    /// families first, each group sorted by name. A family present
+    /// both as plugin and system counts as plugin.
+    fn families_detailed(&self) -> Vec<FontFamilyInfo> {
+        let mut by_name: HashMap<String, bool> = HashMap::new();
+        for face in self.db.faces() {
+            if let Some((name, _)) = face.families.first() {
+                let plugin = by_name.entry(name.clone()).or_insert(false);
+                *plugin = *plugin || self.plugin_ids.contains(&face.id);
+            }
+        }
+        let mut families: Vec<FontFamilyInfo> = by_name
+            .into_iter()
+            .map(|(name, plugin)| FontFamilyInfo { name, plugin })
+            .collect();
+        families.sort_by(|a, b| (!a.plugin, &a.name).cmp(&(!b.plugin, &b.name)));
+        families
+    }
+
+    /// Whether any plugin face carries `family` (matched against
+    /// every localized family name, case-insensitively, like
+    /// [`list_font_weights`]).
+    fn is_plugin_family(&self, family: &str) -> bool {
+        self.db.faces().any(|face| {
+            self.plugin_ids.contains(&face.id)
+                && face
+                    .families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(family))
+        })
+    }
+
     fn query(&self, families: &[&str], weight: u16, italic: bool) -> Option<fontdb::ID> {
         let fams: Vec<fontdb::Family> = families.iter().map(|f| fontdb::Family::Name(f)).collect();
         self.db.query(&fontdb::Query {
@@ -182,6 +438,25 @@ impl FontDb {
             fontdb::Source::SharedFile(path, _) => path.to_string_lossy().into_owned(),
             fontdb::Source::Binary(_) => "binary".to_string(),
         };
+        // File stamp (size + mtime) so replacing a font file in
+        // place — e.g. swapping a font pack between runs — changes
+        // the cache key instead of reusing a stale telop PNG.
+        let stamp = match &info.source {
+            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                std::fs::metadata(path)
+                    .map(|meta| {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        format!("{}:{mtime}", meta.len())
+                    })
+                    .unwrap_or_default()
+            }
+            fontdb::Source::Binary(_) => String::new(),
+        };
         Some(Arc::new(LoadedFace {
             family: info
                 .families
@@ -191,8 +466,8 @@ impl FontDb {
             weight: info.weight.0,
             style: info.style,
             desc: format!(
-                "{}|{}|{}|{}|{:?}",
-                info.post_script_name, source_desc, info.index, info.weight.0, info.style
+                "{}|{}|{}|{}|{:?}|{}",
+                info.post_script_name, source_desc, info.index, info.weight.0, info.style, stamp
             ),
             ascent_ratio: (font.ascent_unscaled() / upem) as f64,
             font,
@@ -331,17 +606,28 @@ pub(crate) fn resolve(props: &TextProps) -> Resolved {
     }
 }
 
-/// All installed font families (primary name per face), sorted,
-/// deduplicated — for the UI font picker.
+/// All font families (primary name per face), sorted,
+/// deduplicated — plugin and system families together.
 pub(crate) fn list_font_families() -> Vec<String> {
     let mut names: Vec<String> = font_db()
-        .db
-        .faces()
-        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .families_detailed()
+        .into_iter()
+        .map(|family| family.name)
         .collect();
     names.sort();
     names.dedup();
     names
+}
+
+/// All font families for the UI picker: plugin families first
+/// (flagged), then system families, each group sorted.
+pub(crate) fn list_font_families_detailed() -> Vec<FontFamilyInfo> {
+    font_db().families_detailed()
+}
+
+/// Whether `family` is provided by a plugin `fonts/` folder.
+pub(crate) fn is_plugin_font_family(family: &str) -> bool {
+    font_db().is_plugin_family(family)
 }
 
 /// Weights available for `family` (matched against every localized
@@ -1988,5 +2274,153 @@ mod tests {
         // The Japanese fallback resolves to something real here.
         let resolved = resolve(&props("あ"));
         assert!(resolved.primary.is_some(), "label: {}", resolved.label);
+        // Detailed list: same name set, plugin group first.
+        let detailed = list_font_families_detailed();
+        let mut detailed_names: Vec<String> =
+            detailed.iter().map(|family| family.name.clone()).collect();
+        detailed_names.sort();
+        assert_eq!(detailed_names, families);
+        let first_system = detailed
+            .iter()
+            .position(|family| !family.plugin)
+            .unwrap_or(detailed.len());
+        assert!(detailed[first_system..].iter().all(|f| !f.plugin));
+    }
+
+    // ----- plugin fonts (v0.6.0) -----
+
+    /// A real font file already on this machine, copied into a
+    /// temp plugin folder by the tests (never committed). Prefers
+    /// small well-known files; falls back to the smallest font in
+    /// the usual system folders. `None` = no fonts here, skip.
+    fn find_real_font_file() -> Option<PathBuf> {
+        const CANDIDATES: &[&str] = &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\msgothic.ttc",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/Library/Fonts/Arial.ttf",
+        ];
+        for candidate in CANDIDATES {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        let system_dirs: Vec<PathBuf> = [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            r"C:\Windows\Fonts",
+            "/System/Library/Fonts",
+            "/Library/Fonts",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        collect_plugin_font_files(&system_dirs)
+            .into_iter()
+            .filter_map(|path| {
+                let len = std::fs::metadata(&path).ok()?.len();
+                (20_000..=8_000_000).contains(&len).then_some((len, path))
+            })
+            .min()
+            .map(|(_, path)| path)
+    }
+
+    /// Unique temp folder, removed on drop.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ves-{tag}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn plugin_scan_registers_real_font_and_skips_broken() {
+        let Some(real_font) = find_real_font_file() else {
+            return; // no fonts on this machine: nothing to copy
+        };
+        let root = TempDir::new("plugin-scan");
+        // Nested pack layout, uppercase extension, broken files of
+        // several flavours, and a real font with a wrong extension
+        // (must be ignored).
+        let nested = root.0.join("pack").join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ext = real_font
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("ttf")
+            .to_uppercase();
+        std::fs::copy(&real_font, nested.join(format!("RealFont.{ext}"))).unwrap();
+        std::fs::copy(&real_font, root.0.join("ignored.txt")).unwrap();
+        std::fs::write(root.0.join("broken.ttf"), b"this is not a font").unwrap();
+        std::fs::write(root.0.join("empty.otf"), b"").unwrap();
+        let deep = root.0.join("a").join("b").join("c");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(
+            deep.join("garbage.ttc"),
+            [0xDE, 0xAD, 0xBE, 0xEF].repeat(64),
+        )
+        .unwrap();
+
+        // Same folder listed twice: files still come back once.
+        let files = collect_plugin_font_files(&[root.0.clone(), root.0.clone()]);
+        assert_eq!(files.len(), 4, "{files:?}");
+        assert!(files.iter().all(|f| !f.ends_with("ignored.txt")));
+
+        // Plugin-only DB (no system fonts): exactly the copied
+        // font's families, all flagged plugin, queryable by name.
+        let fdb = build_font_db(false, &[root.0.clone()]);
+        let report = fdb.report();
+        assert_eq!(report.scanned_files, 4);
+        assert_eq!(report.loaded_files, 1, "broken files skipped: {report:?}");
+        assert!(report.plugin_faces >= 1);
+        assert!(report.plugin_families >= 1);
+        let families = fdb.families_detailed();
+        assert_eq!(families.len(), report.plugin_families);
+        assert!(families.iter().all(|family| family.plugin), "{families:?}");
+        let family = &families[0].name;
+        assert!(fdb.is_plugin_family(family));
+        assert!(fdb.is_plugin_family(&family.to_lowercase()));
+        assert!(!fdb.is_plugin_family("No Such Family XYZ"));
+        let id = fdb
+            .query(&[family], 400, false)
+            .expect("plugin family resolves");
+        assert!(fdb.plugin_ids.contains(&id));
+        assert!(fdb.load(id).is_some(), "plugin face loads for rendering");
+    }
+
+    #[test]
+    fn plugin_scan_tolerates_missing_and_empty_folders() {
+        let root = TempDir::new("plugin-empty");
+        let missing = root.0.join("does-not-exist");
+        let a_file = root.0.join("plain-file");
+        std::fs::write(&a_file, b"x").unwrap();
+        // Missing folder, empty folder, a file where a folder is
+        // expected, and no folders at all: all scan as empty.
+        for dirs in [
+            vec![missing.clone()],
+            vec![root.0.clone()],
+            vec![a_file],
+            vec![],
+        ] {
+            assert!(collect_plugin_font_files(&dirs).is_empty(), "{dirs:?}");
+            let fdb = build_font_db(false, &dirs);
+            assert_eq!(fdb.report().plugin_families, 0);
+            assert!(fdb.families_detailed().is_empty());
+        }
     }
 }

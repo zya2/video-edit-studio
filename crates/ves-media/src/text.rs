@@ -27,8 +27,9 @@
 //! partial PNG and a lost race is not an error.
 
 use crate::textrender::{
-    display_char_count, layout, render_final, render_layout, resolve, AnimState,
+    display_char_count, font_generation, layout, render_final, render_layout, resolve, AnimState,
 };
+pub use crate::textrender::{FontFamilyInfo, FontReloadReport};
 use crate::MediaError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,11 +144,16 @@ pub fn text_render(
     };
 
     // The key covers every style parameter (Debug of the full
-    // props), the resolved face identity, canvas, block size and
-    // the sequence shape.
+    // props), the resolved face identity (incl. the font file's
+    // size/mtime stamp), canvas, block size, the sequence shape
+    // and the font generation — bumped on every font reload, so
+    // PNGs rendered with the previous font set are never reused.
     let key = format!(
-        "v5|{width}x{height}|{}x{}|{props:?}|{}|seq:{sequence_shape:?}@{fps:.3}",
-        layout.block_w, layout.block_h, resolved.face_key
+        "v6|gen{}|{width}x{height}|{}x{}|{props:?}|{}|seq:{sequence_shape:?}@{fps:.3}",
+        font_generation(),
+        layout.block_w,
+        layout.block_h,
+        resolved.face_key
     );
     let hash = cache_hash(&key);
     let dir = text_cache_dir();
@@ -181,9 +187,69 @@ pub fn text_render(
     }
 }
 
-/// Installed font families for the UI picker (sorted, deduplicated).
+/// Font families for the UI picker (sorted, deduplicated;
+/// plugin and system families together).
 pub fn list_font_families() -> Vec<String> {
     crate::textrender::list_font_families()
+}
+
+/// Font families for the UI picker with plugin families first and
+/// flagged (`★` in the UI). Names are the real family names.
+pub fn list_font_families_detailed() -> Vec<FontFamilyInfo> {
+    crate::textrender::list_font_families_detailed()
+}
+
+/// Whether `family` comes from a plugin `fonts/` folder.
+pub fn is_plugin_font_family(family: &str) -> bool {
+    crate::textrender::is_plugin_font_family(family)
+}
+
+/// Plugin font folders scanned for `.ttf` / `.otf` / `.ttc`
+/// (recursively), in priority order: `$VES_FONTS_DIR` when set,
+/// then `fonts/` next to the executable, then `fonts/` under the
+/// current directory. Missing folders scan as empty.
+pub fn plugin_font_dirs() -> Vec<PathBuf> {
+    crate::textrender::plugin_font_dirs()
+}
+
+/// The primary plugin folder (`$VES_FONTS_DIR` when set, else
+/// `fonts/` next to the executable) — where a font pack's `fonts`
+/// folder belongs.
+pub fn fonts_dir() -> PathBuf {
+    crate::textrender::fonts_dir()
+}
+
+/// Creates the primary plugin folder if needed and opens it in
+/// the OS file manager (Explorer / Finder / xdg-open) so the user
+/// can drop font files in. The child process goes through the
+/// same CREATE_NO_WINDOW constructor as ffmpeg spawns; its exit
+/// status is not checked (explorer.exe reports failure even when
+/// it opened the folder).
+pub fn open_fonts_dir() -> Result<PathBuf, MediaError> {
+    let dir = fonts_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        MediaError::Io(format!(
+            "fontsフォルダを作成できませんでした（{}）: {e}",
+            dir.display()
+        ))
+    })?;
+    crate::tools::open_folder_command(&dir)
+        .spawn()
+        .map_err(|e| {
+            MediaError::Io(format!(
+                "fontsフォルダを開けませんでした（{}）: {e}",
+                dir.display()
+            ))
+        })?;
+    Ok(dir)
+}
+
+/// Rebuilds the font database (plugin folders + system fonts)
+/// without restarting and invalidates the telop PNG cache, so
+/// fonts added to / removed from the `fonts/` folder take effect
+/// immediately. Returns what the plugin folders provided.
+pub fn reload_fonts() -> FontReloadReport {
+    crate::textrender::reload_font_db()
 }
 
 /// Weights available for a family (sorted, deduplicated).

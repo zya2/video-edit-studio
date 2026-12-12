@@ -66,6 +66,23 @@ pub fn helper_command(program: &Path) -> Command {
     cmd
 }
 
+/// A `Command` that opens `path` in the OS file manager
+/// (Explorer / Finder / xdg-open), console window suppressed like
+/// every other child process. Spawn it and drop the child:
+/// explorer.exe exits non-zero even on success, so the exit status
+/// must not be treated as an error.
+pub fn open_folder_command(path: &Path) -> Command {
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let program = "xdg-open";
+    let mut cmd = helper_command(Path::new(program));
+    cmd.arg(path);
+    cmd
+}
+
 impl FfmpegTools {
     pub fn ffmpeg_command(&self) -> Command {
         let mut cmd = Command::new(&self.ffmpeg);

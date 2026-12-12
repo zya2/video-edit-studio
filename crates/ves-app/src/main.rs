@@ -793,8 +793,9 @@ struct App {
     /// Last telop rendering error, shown in the status bar and the
     /// telop section until a render succeeds again.
     telop_error: Option<String>,
-    /// Cached system font families (fetched on first telop edit).
-    font_families: Option<Vec<String>>,
+    /// Cached font families (fetched on first telop edit; plugin
+    /// `fonts/` families first and flagged, see ves-media).
+    font_families: Option<Vec<ves_media::FontFamilyInfo>>,
     font_search: String,
     /// Cached weights for one family: (family, weights).
     font_weights_cache: Option<(String, Vec<u16>)>,
@@ -6820,9 +6821,10 @@ impl App {
         // ----- font -----
         ui.separator();
         if self.font_families.is_none() {
-            self.font_families = Some(ves_media::list_font_families());
+            self.font_families = Some(ves_media::list_font_families_detailed());
         }
         let families = self.font_families.clone().unwrap_or_default();
+        let plugin_count = families.iter().filter(|family| family.plugin).count();
         // Search box sits outside the combo popup: egui ComboBox
         // popups close on any click (CloseOnClick), so a text field
         // inside the popup could never be typed into.
@@ -6838,12 +6840,24 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
+            // ★ marks plugin families (fonts/ folder); the saved
+            // family name itself stays the real name.
             let selected = if props.font_family.is_empty() {
                 "自動（日本語）".to_string()
+            } else if families
+                .iter()
+                .any(|family| family.plugin && family.name == props.font_family)
+            {
+                format!("★ {}", props.font_family)
             } else {
                 props.font_family.clone()
             };
-            let query = self.font_search.to_lowercase();
+            let query = self
+                .font_search
+                .trim()
+                .trim_start_matches('★')
+                .trim()
+                .to_lowercase();
             egui::ComboBox::from_id_salt(("font_family", id.0))
                 .selected_text(selected)
                 .width(240.0)
@@ -6860,8 +6874,12 @@ impl App {
                         self.commit_snapshot();
                     }
                     let mut shown = 0usize;
+                    // Group headers, shown when the group has at
+                    // least one entry matching the search.
+                    let mut header_plugin = false;
+                    let mut header_system = false;
                     for family in &families {
-                        if !query.is_empty() && !family.to_lowercase().contains(&query) {
+                        if !query.is_empty() && !family.name.to_lowercase().contains(&query) {
                             continue;
                         }
                         shown += 1;
@@ -6869,13 +6887,35 @@ impl App {
                             ui.label("…（絞り込んでください）");
                             break;
                         }
+                        if family.plugin && !header_plugin {
+                            header_plugin = true;
+                            ui.label(
+                                egui::RichText::new("★ フォントパック（fontsフォルダ）")
+                                    .size(11.0)
+                                    .color(ACCENT),
+                            );
+                        }
+                        if !family.plugin && plugin_count > 0 && !header_system {
+                            header_system = true;
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("システムフォント")
+                                    .size(11.0)
+                                    .color(TEXT_DIM),
+                            );
+                        }
+                        let label = if family.plugin {
+                            format!("★ {}", family.name)
+                        } else {
+                            family.name.clone()
+                        };
                         if ui
-                            .selectable_label(&props.font_family == family, family)
+                            .selectable_label(props.font_family == family.name, label)
                             .clicked()
-                            && props.font_family != *family
+                            && props.font_family != family.name
                         {
                             let mut p = props.clone();
-                            p.font_family = family.clone();
+                            p.font_family = family.name.clone();
                             self.live_set_text(id, p);
                             self.commit_snapshot();
                         }
@@ -6885,6 +6925,48 @@ impl App {
                     }
                 });
         });
+        // Font-pack (plugin) controls: open the fonts/ folder to
+        // drop font files in, then reload without restarting.
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("fontsフォルダを開く").clicked() {
+                match ves_media::open_fonts_dir() {
+                    Ok(dir) => self.set_status(format!(
+                        "fontsフォルダを開きました: {}（フォントを入れたら「再読み込み」）",
+                        dir.display()
+                    )),
+                    Err(e) => self.set_status(e.to_string()),
+                }
+            }
+            if ui.button("フォント再読み込み").clicked() {
+                let report = ves_media::reload_fonts();
+                // Drop every font-derived cache: family/weight
+                // lists, resolved label, telop preview texture,
+                // and the program preview (PNG cache is invalidated
+                // inside ves-media via the font generation).
+                self.font_families = Some(ves_media::list_font_families_detailed());
+                self.font_weights_cache = None;
+                self.resolved_font_cache = None;
+                self.text_preview_key = None;
+                self.text_preview_pending = None;
+                self.text_preview_error = None;
+                self.telop_error = None;
+                self.bump_rev();
+                self.set_status(format!(
+                    "フォントを再読み込みしました（★ {}ファミリー / {}ファイル）",
+                    report.plugin_families, report.loaded_files
+                ));
+            }
+        });
+        ui.label(
+            egui::RichText::new(if plugin_count > 0 {
+                format!("★ = fontsフォルダのフォント（{plugin_count}ファミリー）")
+            } else {
+                "exeの隣の fonts フォルダにフォント（.ttf/.otf/.ttc）を入れると★で表示されます"
+                    .to_string()
+            })
+            .size(10.0)
+            .color(TEXT_DIM),
+        );
         // Weights for the chosen family (cached per family).
         let weights = {
             let stale = self

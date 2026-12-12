@@ -38,12 +38,14 @@ pub use proxy::{
 pub use queue::{run_export_queue, run_queue, ExportJob, ExportJobOutcome, JobState, QueueEvent};
 pub use lut::{builtin_luts, generate_cube, lut_file_for};
 pub use text::{
-    ensure_text_png, ensure_text_renders, list_font_families, list_font_weights, render_text_rgba,
-    resolved_font_label, text_cache_dir, text_render, TextRender, TextSequence,
-    DEFAULT_WRAP_RATIO,
+    ensure_text_png, ensure_text_renders, fonts_dir, is_plugin_font_family, list_font_families,
+    list_font_families_detailed, list_font_weights, open_fonts_dir, plugin_font_dirs, reload_fonts,
+    render_text_rgba, resolved_font_label, text_cache_dir, text_render, FontFamilyInfo,
+    FontReloadReport, TextRender, TextSequence, DEFAULT_WRAP_RATIO,
 };
 pub use tools::{
-    find_tools, helper_command, no_window, parse_probe_json, probe_media, FfmpegTools, MediaInfo,
+    find_tools, helper_command, no_window, open_folder_command, parse_probe_json, probe_media,
+    FfmpegTools, MediaInfo,
 };
 pub use whisper::{
     default_app_data_dir, download_file, ensure_whisper_cli, ensure_whisper_model,

@@ -20,3 +20,6 @@ Thumbs.db
 *.mp3
 /proxy/
 /exports/
+
+# Font packs (plugin fonts next to the exe; never commit binaries)
+/fonts/
