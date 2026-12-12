@@ -151,6 +151,9 @@ impl Default for Transform {
 
 /// How a keyframed value travels from one keyframe to the next. The
 /// interpolation stored on a keyframe governs the segment *after* it.
+/// Phase 5 added the easing family (cubic in/out, back, bounce,
+/// elastic); the original three keep their exact curves so older
+/// projects render identically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Interp {
     #[default]
@@ -159,6 +162,93 @@ pub enum Interp {
     Hold,
     /// Smoothstep ease (`3u² - 2u³`) across the segment.
     Smooth,
+    /// Cubic ease-in (`u³`): slow start.
+    EaseIn,
+    /// Cubic ease-out (`1 - (1-u)³`): slow end.
+    EaseOut,
+    /// Cubic ease-in-out.
+    EaseInOut,
+    /// easeOutBack: overshoots past the target, then settles.
+    Back,
+    /// easeOutBounce: bounces at the target end.
+    Bounce,
+    /// easeOutElastic: springy oscillation around the target.
+    Elastic,
+}
+
+impl Interp {
+    /// Every interpolation kind, in UI presentation order.
+    pub const ALL: [Interp; 9] = [
+        Interp::Linear,
+        Interp::Hold,
+        Interp::Smooth,
+        Interp::EaseIn,
+        Interp::EaseOut,
+        Interp::EaseInOut,
+        Interp::Back,
+        Interp::Bounce,
+        Interp::Elastic,
+    ];
+
+    /// Eased progress for segment-local `u` in 0..=1. `Hold` is
+    /// handled by the caller (it never reaches the next value), but
+    /// returns 0 here for completeness. Back/Bounce/Elastic may
+    /// return values outside 0..=1 (overshoot) — that is the point.
+    /// The ffmpeg expression generator in ves-media mirrors these
+    /// formulas exactly; unit tests pin the representative values.
+    pub fn apply(&self, u: f64) -> f64 {
+        let u = u.clamp(0.0, 1.0);
+        match self {
+            Interp::Linear => u,
+            Interp::Hold => 0.0,
+            Interp::Smooth => u * u * (3.0 - 2.0 * u),
+            Interp::EaseIn => u * u * u,
+            Interp::EaseOut => {
+                let v = 1.0 - u;
+                1.0 - v * v * v
+            }
+            Interp::EaseInOut => {
+                if u < 0.5 {
+                    4.0 * u * u * u
+                } else {
+                    let v = -2.0 * u + 2.0;
+                    1.0 - v * v * v / 2.0
+                }
+            }
+            Interp::Back => {
+                const C1: f64 = 1.70158;
+                const C3: f64 = C1 + 1.0;
+                let v = u - 1.0;
+                1.0 + C3 * v * v * v + C1 * v * v
+            }
+            Interp::Bounce => {
+                const N1: f64 = 7.5625;
+                const D1: f64 = 2.75;
+                if u < 1.0 / D1 {
+                    N1 * u * u
+                } else if u < 2.0 / D1 {
+                    let v = u - 1.5 / D1;
+                    N1 * v * v + 0.75
+                } else if u < 2.5 / D1 {
+                    let v = u - 2.25 / D1;
+                    N1 * v * v + 0.9375
+                } else {
+                    let v = u - 2.625 / D1;
+                    N1 * v * v + 0.984375
+                }
+            }
+            Interp::Elastic => {
+                if u <= 0.0 {
+                    0.0
+                } else if u >= 1.0 {
+                    1.0
+                } else {
+                    let c4 = 2.0 * std::f64::consts::PI / 3.0;
+                    (-10.0 * u).exp2() * ((u * 10.0 - 0.75) * c4).sin() + 1.0
+                }
+            }
+        }
+    }
 }
 
 /// One keyframe. `t` is clip-relative seconds (0 = clip start).
@@ -179,6 +269,9 @@ pub enum KeyframeProp {
     Rotation,
     Opacity,
     Volume,
+    /// Playback speed (Phase 5 speed ramp). Values are speed
+    /// multipliers; the clip's static `speed` is the fallback.
+    Speed,
 }
 
 /// Per-property keyframe lists for one clip. Each list is kept sorted
@@ -193,6 +286,9 @@ pub struct Keyframes {
     pub rotation: Vec<Keyframe>,
     pub opacity: Vec<Keyframe>,
     pub volume: Vec<Keyframe>,
+    /// Speed-ramp keyframes (Phase 5). Empty in older projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speed: Vec<Keyframe>,
 }
 
 impl Keyframes {
@@ -204,6 +300,7 @@ impl Keyframes {
             KeyframeProp::Rotation => &self.rotation,
             KeyframeProp::Opacity => &self.opacity,
             KeyframeProp::Volume => &self.volume,
+            KeyframeProp::Speed => &self.speed,
         }
     }
 
@@ -215,6 +312,7 @@ impl Keyframes {
             KeyframeProp::Rotation => &mut self.rotation,
             KeyframeProp::Opacity => &mut self.opacity,
             KeyframeProp::Volume => &mut self.volume,
+            KeyframeProp::Speed => &mut self.speed,
         }
     }
 
@@ -255,6 +353,7 @@ impl Keyframes {
             && self.rotation.is_empty()
             && self.opacity.is_empty()
             && self.volume.is_empty()
+            && self.speed.is_empty()
     }
 
     /// Splits every property list at clip-relative time `at_rel`,
@@ -272,6 +371,7 @@ impl Keyframes {
         at_rel: f64,
         transform: &Transform,
         volume: f64,
+        speed: f64,
     ) -> (Keyframes, Keyframes) {
         let (lx, rx) = split_keyframes(&self.pos_x, at_rel, transform.x);
         let (ly, ry) = split_keyframes(&self.pos_y, at_rel, transform.y);
@@ -279,6 +379,7 @@ impl Keyframes {
         let (lr, rr) = split_keyframes(&self.rotation, at_rel, transform.rotation_deg);
         let (lo, ro) = split_keyframes(&self.opacity, at_rel, transform.opacity);
         let (lv, rv) = split_keyframes(&self.volume, at_rel, volume);
+        let (lsp, rsp) = split_keyframes(&self.speed, at_rel, speed);
         (
             Keyframes {
                 pos_x: lx,
@@ -287,6 +388,7 @@ impl Keyframes {
                 rotation: lr,
                 opacity: lo,
                 volume: lv,
+                speed: lsp,
             },
             Keyframes {
                 pos_x: rx,
@@ -295,6 +397,7 @@ impl Keyframes {
                 rotation: rr,
                 opacity: ro,
                 volume: rv,
+                speed: rsp,
             },
         )
     }
@@ -305,9 +408,9 @@ impl Keyframes {
     /// bakes the evaluated value at `t = 0`; extending shifts every
     /// keyframe later so the animation stays aligned with the source
     /// content.
-    pub fn head_trimmed(&self, delta: f64, transform: &Transform, volume: f64) -> Keyframes {
+    pub fn head_trimmed(&self, delta: f64, transform: &Transform, volume: f64, speed: f64) -> Keyframes {
         if delta > EPS {
-            return self.split_at(delta, transform, volume).1;
+            return self.split_at(delta, transform, volume, speed).1;
         }
         if delta < -EPS {
             let shift = |list: &Vec<Keyframe>| {
@@ -325,6 +428,7 @@ impl Keyframes {
                 rotation: shift(&self.rotation),
                 opacity: shift(&self.opacity),
                 volume: shift(&self.volume),
+                speed: shift(&self.speed),
             };
         }
         self.clone()
@@ -334,8 +438,8 @@ impl Keyframes {
     /// (only meaningful when `new_duration` is shorter than the old
     /// duration): keyframes past the new end are dropped and the
     /// evaluated value at the new end is baked in.
-    pub fn tail_trimmed(&self, new_duration: f64, transform: &Transform, volume: f64) -> Keyframes {
-        self.split_at(new_duration, transform, volume).0
+    pub fn tail_trimmed(&self, new_duration: f64, transform: &Transform, volume: f64, speed: f64) -> Keyframes {
+        self.split_at(new_duration, transform, volume, speed).0
     }
 
     /// Scales every keyframe time by `factor` (used when clip speed
@@ -357,6 +461,7 @@ impl Keyframes {
             rotation: scale(&self.rotation),
             opacity: scale(&self.opacity),
             volume: scale(&self.volume),
+            speed: scale(&self.speed),
         }
     }
 }
@@ -387,12 +492,8 @@ pub fn eval_keyframes(kfs: &[Keyframe], t: f64, static_value: f64) -> f64 {
     }
     let u = ((t - a.t) / span).clamp(0.0, 1.0);
     match a.interp {
-        Interp::Linear => a.v + (b.v - a.v) * u,
         Interp::Hold => a.v,
-        Interp::Smooth => {
-            let s = u * u * (3.0 - 2.0 * u);
-            a.v + (b.v - a.v) * s
-        }
+        interp => a.v + (b.v - a.v) * interp.apply(u),
     }
 }
 
@@ -439,17 +540,182 @@ pub fn split_keyframes(
     (left, right)
 }
 
+/// One outline (縁取り) layer of a telop. Layers are drawn
+/// outermost-first in list order reversed: `outlines[0]` is the
+/// innermost layer (closest to the glyphs), later entries wrap
+/// around earlier ones. Widths are pixels at project resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutlineLayer {
+    pub width: f64,
+    pub color: [u8; 4],
+}
+
+impl Default for OutlineLayer {
+    fn default() -> Self {
+        OutlineLayer {
+            width: 4.0,
+            color: [0, 0, 0, 255],
+        }
+    }
+}
+
+/// Horizontal alignment of telop lines within the text block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// Per-character telop animation kinds (Phase 5). Whole-clip
+/// entrance presets (pop/slide/bounce…) are plain keyframes and
+/// need no model field; these need the renderer to produce a frame
+/// sequence, so they live on the clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextAnimKind {
+    #[default]
+    None,
+    /// Characters appear one by one (タイプライター).
+    Typewriter,
+    /// Characters fade in one by one.
+    CharFade,
+    /// Characters drop in with a bounce, staggered.
+    CharBounce,
+    /// Continuous sine wave over the whole clip (loops).
+    Wave,
+}
+
+/// Per-character animation settings. `duration` is the length of
+/// one character's animation (for Wave: the loop period);
+/// `stagger` is the delay between neighbouring characters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextAnimation {
+    pub kind: TextAnimKind,
+    pub duration: f64,
+    pub stagger: f64,
+}
+
+impl Default for TextAnimation {
+    fn default() -> Self {
+        TextAnimation {
+            kind: TextAnimKind::None,
+            duration: 0.5,
+            stagger: 0.05,
+        }
+    }
+}
+
+impl TextAnimation {
+    /// Total length of the entrance animation for `chars`
+    /// characters (Wave loops forever and reports its period).
+    pub fn total_duration(&self, chars: usize) -> f64 {
+        match self.kind {
+            TextAnimKind::None => 0.0,
+            TextAnimKind::Wave => self.duration.max(0.1),
+            _ => self.duration.max(0.01) + self.stagger.max(0.0) * chars.saturating_sub(1) as f64,
+        }
+    }
+}
+
+fn default_font_weight() -> u16 {
+    400
+}
+
+fn default_line_spacing() -> f64 {
+    1.4
+}
+
+fn default_bg_padding() -> f64 {
+    12.0
+}
+
 /// Text (telop) clip properties. Colours are RGBA bytes.
+///
+/// Phase 5 replaced the drawtext renderer with an in-process one;
+/// the style fields grew accordingly (font family/weight, tracking,
+/// gradient fill, multi-layer outlines, shadow, rounded background,
+/// vertical writing, per-character animation). Every new field is
+/// `#[serde(default)]`, and a legacy `outline_enabled: true` with no
+/// `outlines` migrates to a single black outline layer (see
+/// [`TextProps::effective_outlines`]), so older projects keep their
+/// look. Ruby is written inline in `text` as `｜漢字《かんじ》`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextProps {
     pub text: String,
     /// Font size in project-resolution pixels.
     pub font_size: f64,
+    /// Fill colour (gradient top colour when `gradient_color` set).
     pub color: [u8; 4],
+    /// Legacy (pre-Phase-5) background switch.
     pub bg_enabled: bool,
     pub bg_color: [u8; 4],
+    /// Legacy (pre-Phase-5) single black outline switch. Kept for
+    /// project compatibility; new UI writes `outlines` instead.
     pub outline_enabled: bool,
+    /// Font family name; empty = automatic Japanese font.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub font_family: String,
+    /// Font weight 100..=900 (400 regular, 700 bold).
+    #[serde(default = "default_font_weight")]
+    pub font_weight: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub italic: bool,
+    /// Extra advance per character, pixels (字間). May be negative.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tracking: f64,
+    /// Line height as a multiple of the font size (行間).
+    #[serde(default = "default_line_spacing")]
+    pub line_spacing: f64,
+    #[serde(default)]
+    pub align: TextAlign,
+    /// Vertical writing (縦書き, columns right to left).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vertical: bool,
+    /// Vertical gradient bottom colour; `None` = solid fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_color: Option<[u8; 4]>,
+    /// Outline layers, innermost first (max 3 in the UI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outlines: Vec<OutlineLayer>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadow_enabled: bool,
+    #[serde(default = "default_shadow_color")]
+    pub shadow_color: [u8; 4],
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_offset_x: f64,
+    #[serde(default = "default_shadow_offset_y")]
+    pub shadow_offset_y: f64,
+    /// Shadow blur radius in pixels.
+    #[serde(default = "default_shadow_blur")]
+    pub shadow_blur: f64,
+    /// Background box padding in pixels.
+    #[serde(default = "default_bg_padding")]
+    pub bg_padding: f64,
+    /// Background box corner radius in pixels.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bg_radius: f64,
+    #[serde(default)]
+    pub animation: TextAnimation,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn default_shadow_color() -> [u8; 4] {
+    [0, 0, 0, 160]
+}
+
+fn default_shadow_offset_y() -> f64 {
+    4.0
+}
+
+fn default_shadow_blur() -> f64 {
+    6.0
 }
 
 impl Default for TextProps {
@@ -461,6 +727,23 @@ impl Default for TextProps {
             bg_enabled: false,
             bg_color: [0, 0, 0, 255],
             outline_enabled: false,
+            font_family: String::new(),
+            font_weight: default_font_weight(),
+            italic: false,
+            tracking: 0.0,
+            line_spacing: default_line_spacing(),
+            align: TextAlign::Center,
+            vertical: false,
+            gradient_color: None,
+            outlines: Vec::new(),
+            shadow_enabled: false,
+            shadow_color: default_shadow_color(),
+            shadow_offset_x: 0.0,
+            shadow_offset_y: default_shadow_offset_y(),
+            shadow_blur: default_shadow_blur(),
+            bg_padding: default_bg_padding(),
+            bg_radius: 0.0,
+            animation: TextAnimation::default(),
         }
     }
 }
@@ -472,6 +755,40 @@ impl TextProps {
             ..TextProps::default()
         }
     }
+
+    /// Outline layers actually drawn: the explicit list, or the
+    /// legacy single black outline (width ≈ font_size/16, matching
+    /// the old drawtext border) when only `outline_enabled` is set.
+    pub fn effective_outlines(&self) -> Vec<OutlineLayer> {
+        if !self.outlines.is_empty() {
+            return self.outlines.clone();
+        }
+        if self.outline_enabled {
+            return vec![OutlineLayer {
+                width: (self.font_size / 16.0).max(1.0),
+                color: [0, 0, 0, 255],
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Total outline width (sum of layers), for block padding.
+    pub fn total_outline_width(&self) -> f64 {
+        self.effective_outlines()
+            .iter()
+            .map(|l| l.width.max(0.0))
+            .sum()
+    }
+
+    /// The style-only copy used by presets/style files: same style,
+    /// empty text and no animation.
+    pub fn style_template(&self) -> TextProps {
+        TextProps {
+            text: String::new(),
+            animation: TextAnimation::default(),
+            ..self.clone()
+        }
+    }
 }
 
 /// Built-in telop style presets for the UI's preset picker:
@@ -481,13 +798,18 @@ impl TextProps {
 /// other project sizes.
 pub fn text_presets() -> Vec<(&'static str, TextProps)> {
     let base = TextProps::default();
+    let black = [0, 0, 0, 255];
     vec![
         (
             "白文字・黒縁取り",
             TextProps {
                 font_size: 64.0,
                 color: [255, 255, 255, 255],
-                outline_enabled: true,
+                font_weight: 700,
+                outlines: vec![OutlineLayer {
+                    width: 6.0,
+                    color: black,
+                }],
                 ..base.clone()
             },
         ),
@@ -496,7 +818,45 @@ pub fn text_presets() -> Vec<(&'static str, TextProps)> {
             TextProps {
                 font_size: 64.0,
                 color: [255, 235, 59, 255],
-                outline_enabled: true,
+                font_weight: 700,
+                outlines: vec![OutlineLayer {
+                    width: 6.0,
+                    color: black,
+                }],
+                ..base.clone()
+            },
+        ),
+        (
+            "二重縁取り",
+            TextProps {
+                font_size: 72.0,
+                color: [255, 255, 255, 255],
+                font_weight: 700,
+                outlines: vec![
+                    OutlineLayer {
+                        width: 5.0,
+                        color: [30, 30, 30, 255],
+                    },
+                    OutlineLayer {
+                        width: 7.0,
+                        color: [255, 170, 0, 255],
+                    },
+                ],
+                ..base.clone()
+            },
+        ),
+        (
+            "グラデーション",
+            TextProps {
+                font_size: 80.0,
+                color: [255, 240, 160, 255],
+                gradient_color: Some([255, 120, 40, 255]),
+                font_weight: 700,
+                outlines: vec![OutlineLayer {
+                    width: 6.0,
+                    color: [90, 30, 0, 255],
+                }],
+                shadow_enabled: true,
                 ..base.clone()
             },
         ),
@@ -507,6 +867,8 @@ pub fn text_presets() -> Vec<(&'static str, TextProps)> {
                 color: [255, 255, 255, 255],
                 bg_enabled: true,
                 bg_color: [0, 0, 0, 200],
+                bg_padding: 16.0,
+                bg_radius: 8.0,
                 ..base.clone()
             },
         ),
@@ -515,7 +877,14 @@ pub fn text_presets() -> Vec<(&'static str, TextProps)> {
             TextProps {
                 font_size: 120.0,
                 color: [255, 255, 255, 255],
-                outline_enabled: true,
+                font_weight: 700,
+                outlines: vec![OutlineLayer {
+                    width: 9.0,
+                    color: black,
+                }],
+                shadow_enabled: true,
+                shadow_offset_y: 6.0,
+                shadow_blur: 10.0,
                 ..base
             },
         ),
@@ -545,7 +914,34 @@ pub struct Crop {
 /// offsets in the Lumetri-wheel sense (0 = neutral, clamped to
 /// -1..1). `temperature` is a Kelvin-style correction amount
 /// (0 = off, -2000..2000).
+/// Chroma-key (green-screen) settings (Phase 5).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChromaKey {
+    pub enabled: bool,
+    /// Key colour (RGB).
+    pub color: [u8; 3],
+    /// Similarity threshold 0.01..=1.0 (ffmpeg `chromakey`).
+    pub similarity: f64,
+    /// Edge blend 0.0..=1.0.
+    pub blend: f64,
+    /// Run `despill` after keying to remove colour spill.
+    pub despill: bool,
+}
+
+impl Default for ChromaKey {
+    fn default() -> Self {
+        ChromaKey {
+            enabled: false,
+            color: [0, 255, 0],
+            similarity: 0.1,
+            blend: 0.1,
+            despill: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
     pub brightness: f64,
@@ -561,6 +957,31 @@ pub struct Effects {
     pub flip_h: bool,
     pub flip_v: bool,
     pub crop: Crop,
+    /// Chroma key (Phase 5).
+    #[serde(default)]
+    pub chroma: ChromaKey,
+    /// LUT selection: empty = none, `builtin:<id>` for a bundled
+    /// LUT, otherwise a path to a `.cube` file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lut: String,
+    /// LUT blend amount 0.0..=1.0.
+    #[serde(default = "default_one")]
+    pub lut_intensity: f64,
+    /// Vignette amount 0.0 (off) .. 1.0 (strong).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub vignette: f64,
+    /// Film grain strength 0.0 (off) .. 100.0.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub grain: f64,
+    /// Mosaic block size in project pixels (0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub mosaic: f64,
+    /// RGB channel shift in project pixels (0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub rgb_shift: f64,
+    /// Fisheye / lens distortion -1.0..=1.0 (0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub fisheye: f64,
 }
 
 impl Default for Effects {
@@ -579,6 +1000,14 @@ impl Default for Effects {
             flip_h: false,
             flip_v: false,
             crop: Crop::default(),
+            chroma: ChromaKey::default(),
+            lut: String::new(),
+            lut_intensity: 1.0,
+            vignette: 0.0,
+            grain: 0.0,
+            mosaic: 0.0,
+            rgb_shift: 0.0,
+            fisheye: 0.0,
         }
     }
 }
@@ -606,11 +1035,18 @@ impl Effects {
             && close(self.crop.top, 0.0)
             && close(self.crop.right, 0.0)
             && close(self.crop.bottom, 0.0)
+            && !self.chroma.enabled
+            && self.lut.is_empty()
+            && close(self.vignette, 0.0)
+            && close(self.grain, 0.0)
+            && close(self.mosaic, 0.0)
+            && close(self.rgb_shift, 0.0)
+            && close(self.fisheye, 0.0)
     }
 
     /// Returns a copy with every parameter clamped to its valid range
     /// (non-finite values fall back to the identity default).
-    pub fn clamped(self) -> Effects {
+    pub fn clamped(&self) -> Effects {
         fn clamp_or(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
             if v.is_finite() {
                 v.clamp(lo, hi)
@@ -644,6 +1080,20 @@ impl Effects {
                 right: clamp_or(self.crop.right, 0.0, f64::MAX, 0.0),
                 bottom: clamp_or(self.crop.bottom, 0.0, f64::MAX, 0.0),
             },
+            chroma: ChromaKey {
+                enabled: self.chroma.enabled,
+                color: self.chroma.color,
+                similarity: clamp_or(self.chroma.similarity, 0.01, 1.0, 0.1),
+                blend: clamp_or(self.chroma.blend, 0.0, 1.0, 0.1),
+                despill: self.chroma.despill,
+            },
+            lut: self.lut.clone(),
+            lut_intensity: clamp_or(self.lut_intensity, 0.0, 1.0, 1.0),
+            vignette: clamp_or(self.vignette, 0.0, 1.0, 0.0),
+            grain: clamp_or(self.grain, 0.0, 100.0, 0.0),
+            mosaic: clamp_or(self.mosaic, 0.0, 200.0, 0.0),
+            rgb_shift: clamp_or(self.rgb_shift, 0.0, 100.0, 0.0),
+            fisheye: clamp_or(self.fisheye, -1.0, 1.0, 0.0),
         }
     }
 }
@@ -677,6 +1127,14 @@ pub struct Clip {
     pub audio_fade_in: f64,
     /// Audio fade-out length in timeline seconds (0 = none).
     pub audio_fade_out: f64,
+    /// Reverse playback (Phase 5): the source span plays backwards.
+    /// The whole span is buffered by ffmpeg's `reverse`, so very
+    /// long clips use a lot of memory (the UI warns past 30 s).
+    pub reverse: bool,
+    /// Freeze frame (Phase 5): when set, the clip shows the single
+    /// source frame at this source time for its whole duration
+    /// (audio is silent) and the duration trims freely.
+    pub freeze_at: Option<f64>,
 }
 
 /// Deserialisation accepts both the current shape and the v0.2.0
@@ -715,6 +1173,10 @@ impl<'de> Deserialize<'de> for Clip {
             audio_fade_in: f64,
             #[serde(default)]
             audio_fade_out: f64,
+            #[serde(default)]
+            reverse: bool,
+            #[serde(default)]
+            freeze_at: Option<f64>,
         }
 
         let de = ClipDe::deserialize(deserializer)?;
@@ -744,6 +1206,8 @@ impl<'de> Deserialize<'de> for Clip {
             speed: de.speed,
             audio_fade_in: de.audio_fade_in,
             audio_fade_out: de.audio_fade_out,
+            reverse: de.reverse,
+            freeze_at: de.freeze_at,
         })
     }
 }
@@ -771,6 +1235,8 @@ impl Clip {
             speed: 1.0,
             audio_fade_in: 0.0,
             audio_fade_out: 0.0,
+            reverse: false,
+            freeze_at: None,
         }
     }
 
@@ -790,6 +1256,8 @@ impl Clip {
             speed: 1.0,
             audio_fade_in: 0.0,
             audio_fade_out: 0.0,
+            reverse: false,
+            freeze_at: None,
         }
     }
 
@@ -816,9 +1284,104 @@ impl Clip {
         self.timeline_start + self.duration
     }
 
-    /// Source seconds covered by this clip: `duration * speed`.
+    /// Playback speed at clip-relative time `rel`: the speed-ramp
+    /// keyframes when present, else the static `speed`. Clamped to
+    /// the valid range so the source mapping stays monotonic.
+    pub fn speed_at_rel(&self, rel: f64) -> f64 {
+        eval_keyframes(&self.keyframes.speed, rel, self.speed).clamp(MIN_SPEED, MAX_SPEED)
+    }
+
+    /// True when a speed ramp (speed keyframes) is present.
+    pub fn has_speed_ramp(&self) -> bool {
+        !self.keyframes.speed.is_empty()
+    }
+
+    /// Source seconds consumed from the clip head to clip-relative
+    /// time `rel`: the integral of the speed curve. Without a ramp
+    /// this is `rel * speed`. With a ramp it is numeric integration
+    /// (Simpson, split at keyframe times) — deterministic and exact
+    /// enough that editor mapping and graph segmentation agree.
+    pub fn source_offset_at_rel(&self, rel: f64) -> f64 {
+        let rel = rel.clamp(0.0, self.duration);
+        if !self.has_speed_ramp() {
+            return rel * self.speed;
+        }
+        // Segment boundaries: 0, keyframe times inside (0, rel), rel.
+        let mut points: Vec<f64> = vec![0.0];
+        for k in &self.keyframes.speed {
+            if k.t > 0.0 && k.t < rel {
+                points.push(k.t);
+            }
+        }
+        points.push(rel);
+        let mut total = 0.0;
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b - a <= EPS {
+                continue;
+            }
+            // Simpson with 16 subdivisions per keyframe segment.
+            let n = 16usize;
+            let h = (b - a) / n as f64;
+            let mut sum = self.speed_at_rel(a) + self.speed_at_rel(b);
+            for i in 1..n {
+                let w = if i % 2 == 1 { 4.0 } else { 2.0 };
+                sum += w * self.speed_at_rel(a + h * i as f64);
+            }
+            total += sum * h / 3.0;
+        }
+        total
+    }
+
+    /// Like [`Clip::source_offset_at_rel`] but extrapolates linearly
+    /// outside the clip (transition handles): before the head at the
+    /// head speed, past the tail at the tail speed. The render graph
+    /// uses this to find source times for transition windows.
+    pub fn source_offset_extrapolated(&self, rel: f64) -> f64 {
+        if rel < 0.0 {
+            rel * self.speed_at_rel(0.0)
+        } else if rel > self.duration {
+            self.source_offset_at_rel(self.duration)
+                + (rel - self.duration) * self.speed_at_rel(self.duration)
+        } else {
+            self.source_offset_at_rel(rel)
+        }
+    }
+
+    /// Inverse of [`Clip::source_offset_at_rel`]: the clip-relative
+    /// time at which `offset` source seconds have been consumed
+    /// (binary search on the monotonic integral).
+    pub fn rel_at_source_offset(&self, offset: f64) -> f64 {
+        if !self.has_speed_ramp() {
+            return (offset / self.speed).clamp(0.0, self.duration);
+        }
+        let total = self.source_offset_at_rel(self.duration);
+        if offset <= 0.0 {
+            return 0.0;
+        }
+        if offset >= total {
+            return self.duration;
+        }
+        let (mut lo, mut hi) = (0.0, self.duration);
+        for _ in 0..48 {
+            let mid = (lo + hi) / 2.0;
+            if self.source_offset_at_rel(mid) < offset {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) / 2.0
+    }
+
+    /// Source seconds covered by this clip: the integral of the
+    /// speed curve over its duration (`duration * speed` without a
+    /// ramp). Freeze clips cover no source span.
     pub fn source_duration(&self) -> f64 {
-        self.duration * self.speed
+        if self.freeze_at.is_some() {
+            return 0.0;
+        }
+        self.source_offset_at_rel(self.duration)
     }
 
     pub fn source_out(&self) -> f64 {
@@ -836,9 +1399,19 @@ impl Clip {
     }
 
     /// Source time corresponding to timeline time `t`, honouring the
-    /// clip speed: `source_in + (t - timeline_start) * speed`.
+    /// speed curve (and reverse playback: the span plays backwards
+    /// from `source_out`). Freeze clips always report the frozen
+    /// source time.
     pub fn source_time_at(&self, t: f64) -> f64 {
-        self.source_in + self.rel_time(t) * self.speed
+        if let Some(freeze) = self.freeze_at {
+            return freeze;
+        }
+        let offset = self.source_offset_at_rel(self.rel_time(t));
+        if self.reverse {
+            self.source_out() - offset
+        } else {
+            self.source_in + offset
+        }
     }
 
     /// The transform at timeline time `t` with keyframes applied.

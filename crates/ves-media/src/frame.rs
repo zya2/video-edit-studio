@@ -152,7 +152,7 @@ pub fn export_frame_png(
         time,
         crate::preview::PreviewScale::Full,
     )?;
-    crate::text::ensure_text_renders(tools, &plan.text_renders)?;
+    crate::text::ensure_text_renders(&plan.text_renders)?;
     let mut cmd = tools.ffmpeg_command();
     cmd.args(["-y", "-v", "error", "-nostdin"]);
     crate::preview::add_inputs(&mut cmd, &plan.inputs);

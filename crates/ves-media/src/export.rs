@@ -25,12 +25,18 @@ use std::sync::Arc;
 use ves_core::{MediaId, MediaKind, Project, TrackKind};
 
 /// One ffmpeg input: a media file plus the extra args it needs
-/// (`-loop 1` for images and telop PNGs).
+/// (`-loop 1` for images and static telop PNGs; `-framerate` and
+/// optionally `-stream_loop -1` for animated telop PNG sequences,
+/// whose `path` is the image2 pattern).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportInput {
     pub media_id: MediaId,
     pub path: PathBuf,
     pub loop_image: bool,
+    /// Image2 sequence frame rate (animated telops only).
+    pub framerate: Option<f64>,
+    /// Loop the sequence forever (`-stream_loop -1`).
+    pub stream_loop: bool,
 }
 
 /// The generated filter graph plus everything needed to run it.
@@ -78,6 +84,8 @@ pub fn build_export_plan_with(project: &Project, loudnorm: bool) -> Result<Expor
             // Export always uses the original, never the proxy.
             path: crate::proxy::resolve_media_path(project, media, crate::proxy::MediaUse::Export),
             loop_image: media.kind == MediaKind::Image,
+            framerate: None,
+            stream_loop: false,
         });
         input_index.insert(media_id, idx);
         idx
@@ -104,22 +112,47 @@ pub fn build_export_plan_with(project: &Project, loudnorm: bool) -> Result<Expor
                 for clip in &track.clips {
                     let (idx, media_duration, src_w, src_h, has_audio, natural_size) =
                         if let Some(props) = clip.text_props() {
-                            let render = text_render(props, w, h);
+                            let render = text_render(props, w, h, clip.duration, fps);
                             let (block_w, block_h) = (render.block_width, render.block_height);
-                            let idx = if let Some(&idx) = text_input_index.get(&render.path) {
+                            // Animated telops are PNG sequences: the
+                            // input is the image2 pattern at the
+                            // sequence frame rate (looped forever
+                            // for looping animations). A finite
+                            // sequence reports its duration as the
+                            // media duration, so a clip longer than
+                            // the animation clone-pads the last
+                            // frame via the window's post_pad.
+                            let (input_path, loop_image, framerate, stream_loop, media_dur) =
+                                match &render.sequence {
+                                    Some(seq) => (
+                                        seq.pattern_path.clone(),
+                                        false,
+                                        Some(seq.fps),
+                                        seq.loop_forever,
+                                        if seq.loop_forever {
+                                            None
+                                        } else {
+                                            Some(seq.duration)
+                                        },
+                                    ),
+                                    None => (render.path.clone(), true, None, false, None),
+                                };
+                            let idx = if let Some(&idx) = text_input_index.get(&input_path) {
                                 idx
                             } else {
                                 let idx = inputs.len();
                                 inputs.push(ExportInput {
                                     media_id: MediaId(0),
-                                    path: render.path.clone(),
-                                    loop_image: true,
+                                    path: input_path.clone(),
+                                    loop_image,
+                                    framerate,
+                                    stream_loop,
                                 });
-                                text_input_index.insert(render.path.clone(), idx);
+                                text_input_index.insert(input_path, idx);
                                 text_renders.push(render);
                                 idx
                             };
-                            (idx, None, block_w, block_h, false, true)
+                            (idx, media_dur, block_w, block_h, false, true)
                         } else {
                             let media_id = clip.media_id().unwrap();
                             let media = project.media(media_id).ok_or(MediaError::EmptyProject)?;
@@ -170,9 +203,12 @@ pub fn build_export_plan_with(project: &Project, loudnorm: bool) -> Result<Expor
                     overlay_prev = out_label;
                     video_count += 1;
 
-                    if has_audio && video_track_audio_active(project, track) {
+                    if has_audio
+                        && clip.freeze_at.is_none()
+                        && video_track_audio_active(project, track)
+                    {
                         let alabel = format!("a{audio_count}");
-                        audio_filters_list.push(audio_filters(
+                        audio_filters_list.extend(audio_filters(
                             &AudioChainParams {
                                 track,
                                 clip,
@@ -202,7 +238,8 @@ pub fn build_export_plan_with(project: &Project, loudnorm: bool) -> Result<Expor
                         continue;
                     };
                     let media = project.media(media_id).ok_or(MediaError::EmptyProject)?;
-                    if !media.has_audio {
+                    if !media.has_audio || clip.freeze_at.is_some() {
+                        // Freeze clips are silent.
                         continue;
                     }
                     let idx = media_input(media_id, &mut inputs);
@@ -213,7 +250,7 @@ pub fn build_export_plan_with(project: &Project, loudnorm: bool) -> Result<Expor
                     };
                     let window = clip_window(project, track, clip, media_duration);
                     let alabel = format!("a{audio_count}");
-                    audio_filters_list.push(audio_filters(
+                    audio_filters_list.extend(audio_filters(
                         &AudioChainParams {
                             track,
                             clip,
@@ -384,6 +421,12 @@ fn run_export_once(
     let mut cmd = tools.ffmpeg_command();
     cmd.args(["-y", "-hide_banner", "-nostats", "-progress", "pipe:1"]);
     for input in &plan.inputs {
+        if input.stream_loop {
+            cmd.args(["-stream_loop", "-1"]);
+        }
+        if let Some(framerate) = input.framerate {
+            cmd.args(["-framerate", &num(framerate)]);
+        }
         if input.loop_image {
             cmd.args(["-loop", "1"]);
         }
@@ -465,7 +508,7 @@ pub fn export_mp4(
     progress: &mut dyn FnMut(f64),
 ) -> Result<ExportReport, MediaError> {
     let plan = build_export_plan_with(project, options.loudnorm)?;
-    ensure_text_renders(tools, &plan.text_renders)?;
+    ensure_text_renders(&plan.text_renders)?;
     let available = list_encoders(tools)?;
     let encoder = pick_encoder(&available, options.encoder.as_deref()).ok_or_else(|| {
         MediaError::ExportFailed(

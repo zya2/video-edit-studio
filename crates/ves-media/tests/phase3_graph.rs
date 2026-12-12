@@ -100,7 +100,7 @@ fn telop_block_is_centre_anchored_in_graph() {
     // Tight block, not a full-canvas PNG.
     assert!(render.block_width < 1920, "{render:?}");
     assert!(render.block_height < 1080, "{render:?}");
-    assert_eq!(render.lines, vec!["100%の力: テスト'引用'"]);
+    assert!(render.sequence.is_none());
     // Natural-size scale (no fit+pad) and centre overlay placement.
     let g = &plan.filter_complex;
     assert!(
@@ -125,7 +125,7 @@ fn telop_block_is_centre_anchored_in_graph() {
 }
 
 #[test]
-fn long_telop_wraps_in_render_lines() {
+fn long_telop_wraps_in_render_block() {
     let mut editor = Editor::new(Project::new("t", 1280, 720, 30.0));
     let v2 = editor.project.tracks[1].id;
     let long = "これは折り返しのテストです。".repeat(6);
@@ -134,14 +134,19 @@ fn long_telop_wraps_in_render_lines() {
     editor.add_text_clip(v2, 0.0, 3.0, props).unwrap();
     let plan = build_export_plan(&editor.project).unwrap();
     let render = &plan.text_renders[0];
-    // 1280 * 0.9 / 48 = 24 full-width chars per line.
-    assert!(render.lines.len() >= 3, "{:?}", render.lines);
-    for line in &render.lines {
-        assert!(
-            estimate_text_width(line, 48.0) <= 1280.0 * 0.9 + 48.0,
-            "{line:?} too wide"
-        );
-    }
+    // Measured wrapping (Phase 5 renderer): the block fits the
+    // 0.9-width budget and stacks at least three lines
+    // (3 * 48px * 1.4 line spacing = 201.6px).
+    assert!(
+        render.block_width as f64 <= 1280.0 * 0.9 + 64.0,
+        "block {} too wide",
+        render.block_width
+    );
+    assert!(
+        render.block_height >= 190,
+        "block {} too short for 3 lines",
+        render.block_height
+    );
 }
 
 #[test]

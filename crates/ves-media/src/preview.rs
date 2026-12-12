@@ -20,8 +20,9 @@
 use crate::expr::num;
 use crate::frame::Frame;
 use crate::graph::{
-    audio_filters, audio_track_active, clip_window, video_filters, video_track_active,
-    video_track_audio_active, AudioChainParams, VideoChainParams,
+    audio_filters, audio_track_active, clip_window, rel_at_offset_extrapolated,
+    source_at_rel_extrapolated, video_filters, video_track_active, video_track_audio_active,
+    AudioChainParams, VideoChainParams,
 };
 use crate::text::{ensure_text_renders, text_render, TextRender};
 use crate::tools::FfmpegTools;
@@ -78,10 +79,16 @@ fn preview_fps(project: &Project) -> f64 {
 pub struct PreviewInput {
     pub media_id: MediaId,
     pub path: PathBuf,
-    /// Input-side `-ss` seek (seconds into the source). Ignored for
-    /// images, which are looped instead.
+    /// Input-side `-ss` seek (seconds into the source; clip-relative
+    /// seconds for telop sequences). Ignored for images, which are
+    /// looped instead.
     pub seek: f64,
     pub loop_image: bool,
+    /// Image2 sequence frame rate (animated telops only); `path`
+    /// is then the sequence pattern.
+    pub framerate: Option<f64>,
+    /// Loop the sequence forever (`-stream_loop -1`).
+    pub stream_loop: bool,
     /// Set for the synthetic lavfi fallback input used when no clip is
     /// active after `t0`.
     pub lavfi: Option<String>,
@@ -134,25 +141,95 @@ fn preview_window(
     if eff_start >= window.disp_end - 1e-9 {
         return None;
     }
-    let speed = clip.speed;
-    let src_at_eff = clip.source_in + (eff_start - clip.timeline_start) * speed;
-    let seek = src_at_eff.max(0.0);
-    let pre_pad = if src_at_eff < 0.0 {
-        -src_at_eff / speed
-    } else {
-        0.0
+    // Freeze: seek to the frozen frame and clone it over the whole
+    // remaining span (the graph's select + tpad does the cloning).
+    if clip.freeze_at.is_some() {
+        return Some(PreviewWindow {
+            seek: window.src_trim_start,
+            eff_start,
+            trim_end: (window.src_trim_end - window.src_trim_start).max(0.001),
+            pre_pad: 0.0,
+            post_pad: window.disp_end - eff_start,
+        });
+    }
+    let rel_eff = eff_start - clip.timeline_start;
+    let rel_end = window.disp_end - clip.timeline_start;
+    // Source times shown at the effective start / display end,
+    // following the speed curve and reverse mirroring. For a telop
+    // sequence this is simply clip-relative time.
+    let src_eff = source_at_rel_extrapolated(clip, rel_eff);
+    let src_end = source_at_rel_extrapolated(clip, rel_end);
+    let needed_lo = src_eff.min(src_end);
+    let needed_hi = src_eff.max(src_end);
+    let avail_hi = media_duration.unwrap_or(f64::INFINITY);
+    let lo = needed_lo.max(0.0);
+    let hi = needed_hi.min(avail_hi);
+    if hi <= lo {
+        // The whole remaining span is outside the available source
+        // (e.g. preview starts after a finite telop sequence or
+        // the media ended, inside the clone-pad zone): seek to
+        // the nearest edge frame and clone it over the span.
+        let (seek, trim_end) = if needed_lo >= avail_hi {
+            let seek = (avail_hi - 0.04).max(0.0);
+            (seek, (avail_hi - seek).max(0.001))
+        } else {
+            (0.0, 0.04f64.min(avail_hi).max(0.001))
+        };
+        return Some(PreviewWindow {
+            seek,
+            eff_start,
+            trim_end,
+            pre_pad: 0.0,
+            post_pad: window.disp_end - eff_start,
+        });
+    }
+    // Handle deficits still ahead of / behind the available
+    // source, converted to display seconds via the inverse
+    // mapping. Forward clips run out at the high source end;
+    // reversed clips show the high end first, so their deficits
+    // swap sides.
+    let total = clip.source_offset_at_rel(clip.duration);
+    let rel_at_source = |src: f64| {
+        let offset = if clip.reverse {
+            total - (src - clip.source_in)
+        } else {
+            src - clip.source_in
+        };
+        rel_at_offset_extrapolated(clip, offset)
     };
-    let src_end_needed = clip.source_in + (window.disp_end - clip.timeline_start) * speed;
-    let src_avail_end = match media_duration {
-        Some(d) => src_end_needed.min(d),
-        None => src_end_needed,
+    let (pre_pad, post_pad) = if clip.reverse {
+        (
+            if src_eff > avail_hi {
+                (rel_at_source(avail_hi) - rel_eff).max(0.0)
+            } else {
+                0.0
+            },
+            if src_end < 0.0 {
+                (rel_end - rel_at_source(0.0)).max(0.0)
+            } else {
+                0.0
+            },
+        )
+    } else {
+        (
+            if src_eff < 0.0 {
+                (rel_at_source(0.0) - rel_eff).max(0.0)
+            } else {
+                0.0
+            },
+            if src_end > avail_hi {
+                (rel_end - rel_at_source(avail_hi)).max(0.0)
+            } else {
+                0.0
+            },
+        )
     };
     Some(PreviewWindow {
-        seek,
+        seek: lo,
         eff_start,
-        trim_end: (src_avail_end - seek).max(0.0),
+        trim_end: hi - lo,
         pre_pad,
-        post_pad: (src_end_needed - src_avail_end) / speed,
+        post_pad,
     })
 }
 
@@ -191,10 +268,24 @@ pub fn build_preview_video_plan(
             continue;
         }
         for clip in &track.clips {
-            // Telop block size is filled in below from the render;
-            // media size here. (0,0) marks text until then.
-            let (media_duration, src_w, src_h) = if clip.is_text() {
-                (None, 0, 0)
+            // Telop renders are computed up front: an animated
+            // telop's sequence duration feeds the window math
+            // (finite sequence = media duration, looping = None).
+            let render = clip.text_props().map(|props| {
+                text_render(
+                    props,
+                    project.width,
+                    project.height,
+                    clip.duration,
+                    project.fps,
+                )
+            });
+            let (media_duration, src_w, src_h) = if let Some(render) = &render {
+                let dur = match &render.sequence {
+                    Some(seq) if !seq.loop_forever => Some(seq.duration),
+                    _ => None,
+                };
+                (dur, render.block_width, render.block_height)
             } else {
                 let media = project
                     .media(clip.media_id().unwrap())
@@ -211,20 +302,40 @@ pub fn build_preview_video_plan(
                 continue;
             };
             let idx = inputs.len();
-            let (src_w, src_h, natural_size) = if let Some(props) = clip.text_props() {
-                let render = text_render(props, project.width, project.height);
-                let block = (render.block_width, render.block_height);
+            let natural_size = render.is_some();
+            if let Some(render) = render {
+                // Static telop: looped PNG. Animated telop: PNG
+                // sequence seeked to the clip-relative time at the
+                // preview start (image2 `-ss`; with
+                // `-stream_loop -1` the seek wraps into the loop,
+                // verified against ffmpeg).
+                let (path, seek, loop_image, framerate, stream_loop) = match &render.sequence {
+                    Some(seq) => (
+                        seq.pattern_path.clone(),
+                        win.seek,
+                        false,
+                        Some(seq.fps),
+                        seq.loop_forever,
+                    ),
+                    None => (render.path.clone(), 0.0, true, None, false),
+                };
                 inputs.push(PreviewInput {
                     media_id: MediaId(0),
-                    path: render.path.clone(),
-                    seek: 0.0,
-                    loop_image: true,
+                    path,
+                    seek,
+                    loop_image,
+                    framerate,
+                    stream_loop,
                     lavfi: None,
                 });
-                if !text_renders.iter().any(|r| r.path == render.path) {
+                let already = text_renders.iter().any(|r| {
+                    r.path == render.path
+                        && r.sequence.as_ref().map(|s| &s.pattern_path)
+                            == render.sequence.as_ref().map(|s| &s.pattern_path)
+                });
+                if !already {
                     text_renders.push(render);
                 }
-                (block.0, block.1, true)
             } else {
                 let media_id = clip.media_id().unwrap();
                 let media = project.media(media_id).unwrap();
@@ -238,10 +349,11 @@ pub fn build_preview_video_plan(
                     ),
                     seek: win.seek,
                     loop_image: media.kind == MediaKind::Image,
+                    framerate: None,
+                    stream_loop: false,
                     lavfi: None,
                 });
-                (src_w, src_h, false)
-            };
+            }
             let label = format!("v{video_count}");
             let (statements, overlay) = video_filters(
                 &VideoChainParams {
@@ -290,6 +402,8 @@ pub fn build_preview_video_plan(
             path: PathBuf::new(),
             seek: 0.0,
             loop_image: false,
+            framerate: None,
+            stream_loop: false,
             lavfi: Some(format!(
                 "color=c=black:s={w}x{h}:r={}:d={}",
                 num(fps),
@@ -332,6 +446,7 @@ pub fn build_preview_audio_plan(
 
     let mut inputs: Vec<PreviewInput> = Vec::new();
     let mut contribs: Vec<String> = Vec::new();
+    let mut contrib_count = 0usize;
     for track in &project.tracks {
         let active = match track.kind {
             TrackKind::Video => video_track_audio_active(project, track),
@@ -347,7 +462,8 @@ pub fn build_preview_audio_plan(
             let Some(media) = project.media(media_id) else {
                 continue;
             };
-            if !media.has_audio {
+            if !media.has_audio || clip.freeze_at.is_some() {
+                // Freeze clips are silent.
                 continue;
             }
             let media_duration = if media.kind == MediaKind::Image {
@@ -369,10 +485,13 @@ pub fn build_preview_audio_plan(
                 ),
                 seek: win.seek,
                 loop_image: false,
+                framerate: None,
+                stream_loop: false,
                 lavfi: None,
             });
-            let label = format!("a{}", contribs.len());
-            contribs.push(audio_filters(
+            let label = format!("a{contrib_count}");
+            contrib_count += 1;
+            contribs.extend(audio_filters(
                 &AudioChainParams {
                     track,
                     clip,
@@ -398,6 +517,8 @@ pub fn build_preview_audio_plan(
             path: PathBuf::new(),
             seek: 0.0,
             loop_image: false,
+            framerate: None,
+            stream_loop: false,
             lavfi: Some(format!(
                 "anullsrc=channel_layout=stereo:sample_rate={sample_rate}"
             )),
@@ -405,7 +526,7 @@ pub fn build_preview_audio_plan(
         format!("[0:a]atrim=end={}[aout]", num(duration))
     } else {
         let mut filters: Vec<String> = contribs;
-        let labels: Vec<String> = (0..filters.len()).map(|i| format!("[a{i}]")).collect();
+        let labels: Vec<String> = (0..contrib_count).map(|i| format!("[a{i}]")).collect();
         filters.push(format!(
             "{}amix=inputs={}:duration=longest:normalize=0,apad,atrim=end={}[aout]",
             labels.join(""),
@@ -429,6 +550,12 @@ pub(crate) fn add_inputs(cmd: &mut std::process::Command, inputs: &[PreviewInput
         if let Some(lavfi) = &input.lavfi {
             cmd.args(["-f", "lavfi", "-i", lavfi]);
             continue;
+        }
+        if input.stream_loop {
+            cmd.args(["-stream_loop", "-1"]);
+        }
+        if let Some(framerate) = input.framerate {
+            cmd.args(["-framerate", &num(framerate)]);
         }
         if input.loop_image {
             cmd.args(["-loop", "1"]);
@@ -490,7 +617,7 @@ impl PreviewEngine {
         scale: PreviewScale,
     ) -> Result<PreviewEngine, MediaError> {
         let plan = build_preview_video_plan(project, t0, scale)?;
-        ensure_text_renders(tools, &plan.text_renders)?;
+        ensure_text_renders(&plan.text_renders)?;
         let mut cmd = tools.ffmpeg_command();
         cmd.args(["-v", "error", "-nostdin"]);
         add_inputs(&mut cmd, &plan.inputs);

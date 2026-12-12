@@ -34,8 +34,9 @@ use std::time::{Duration, Instant};
 use ves_core::io::{self as core_io, AUTOSAVE_INTERVAL};
 use ves_core::{
     Clip, ClipId, ClipKind, Editor, Effects, Interp, KeyframeProp, Keyframes, MediaId, MediaKind,
-    NewClip, Project, TextProps, TrackId, TrackKind, Transform, Transition, TransitionId,
-    TransitionKind, FPS_PRESETS, MAX_SPEED, MIN_SPEED, RESOLUTION_PRESETS,
+    NewClip, OutlineLayer, Project, TextAlign, TextAnimKind, TextProps, TrackId, TrackKind,
+    Transform, Transition, TransitionId, TransitionKind, FPS_PRESETS, MAX_SPEED, MIN_SPEED,
+    RESOLUTION_PRESETS,
 };
 use ves_media::{AudioShared, FfmpegTools, PreviewAudio, PreviewEngine, PreviewScale};
 
@@ -181,6 +182,7 @@ fn prop_label(prop: KeyframeProp) -> &'static str {
         KeyframeProp::Rotation => "回転",
         KeyframeProp::Opacity => "不透明度",
         KeyframeProp::Volume => "音量",
+        KeyframeProp::Speed => "速度",
     }
 }
 
@@ -189,6 +191,22 @@ fn interp_label(interp: Interp) -> &'static str {
         Interp::Linear => "Linear",
         Interp::Hold => "Hold",
         Interp::Smooth => "Smooth",
+        Interp::EaseIn => "イーズイン",
+        Interp::EaseOut => "イーズアウト",
+        Interp::EaseInOut => "イーズインアウト",
+        Interp::Back => "バック",
+        Interp::Bounce => "バウンド",
+        Interp::Elastic => "エラスティック",
+    }
+}
+
+fn text_anim_label(kind: TextAnimKind) -> &'static str {
+    match kind {
+        TextAnimKind::None => "なし",
+        TextAnimKind::Typewriter => "タイプライター",
+        TextAnimKind::CharFade => "文字ごとフェード",
+        TextAnimKind::CharBounce => "文字ごと跳ね",
+        TextAnimKind::Wave => "ウェーブ",
     }
 }
 
@@ -211,8 +229,16 @@ fn eval_prop(clip: &Clip, prop: KeyframeProp, rel: f64) -> f64 {
         KeyframeProp::Rotation => (&clip.keyframes.rotation, s.rotation_deg),
         KeyframeProp::Opacity => (&clip.keyframes.opacity, s.opacity),
         KeyframeProp::Volume => (&clip.keyframes.volume, clip.volume),
+        KeyframeProp::Speed => (&clip.keyframes.speed, clip.speed),
     };
-    ves_core::eval_keyframes(kfs, rel, stat)
+    let v = ves_core::eval_keyframes(kfs, rel, stat);
+    if prop == KeyframeProp::Speed {
+        // Match Clip::speed_at_rel: the ramp is clamped to the
+        // valid speed range so the source mapping stays monotonic.
+        v.clamp(MIN_SPEED, MAX_SPEED)
+    } else {
+        v
+    }
 }
 
 /// Display rectangle of a clip on the project canvas, in project
@@ -235,7 +261,7 @@ fn clip_display_rect(
                 return None;
             }
             let (mut sw, mut sh) = (media.width as f64, media.height as f64);
-            let fx = clip.effects;
+            let fx = &clip.effects;
             if fx.crop.left > 0.0
                 || fx.crop.top > 0.0
                 || fx.crop.right > 0.0
@@ -449,10 +475,66 @@ struct EditSnapshot {
     clip: ClipId,
     transform: Transform,
     volume: f64,
+    /// Static speed, for live edits from the 速度 prop row (the
+    /// commit replays it through `Editor::set_speed`, which adjusts
+    /// the clip duration).
+    speed: f64,
     keyframes: Keyframes,
     effects: Effects,
     text: Option<TextProps>,
     last_change: Instant,
+}
+
+/// Whole-clip entrance presets for telops (plain keyframes at the
+/// clip head; see [`App::apply_entrance_preset`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntranceKind {
+    Pop,
+    SlideFromTop,
+    SlideFromBottom,
+    SlideFromLeft,
+    SlideFromRight,
+    BounceIn,
+    FadeIn,
+    RotateIn,
+}
+
+impl EntranceKind {
+    fn label(&self) -> &'static str {
+        match self {
+            EntranceKind::Pop => "ポップ",
+            EntranceKind::SlideFromTop => "スライドイン（上から）",
+            EntranceKind::SlideFromBottom => "スライドイン（下から）",
+            EntranceKind::SlideFromLeft => "スライドイン（左から）",
+            EntranceKind::SlideFromRight => "スライドイン（右から）",
+            EntranceKind::BounceIn => "バウンドイン",
+            EntranceKind::FadeIn => "フェードイン",
+            EntranceKind::RotateIn => "回転イン",
+        }
+    }
+}
+
+/// Loads a named-preset file (`Vec<(String, T)>` JSON) from the app
+/// data folder; a missing or broken file is simply an empty list.
+fn load_named_presets<T: serde::de::DeserializeOwned>(file_name: &str) -> Vec<(String, T)> {
+    let path = ves_media::default_app_data_dir().join(file_name);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Saves a named-preset file; returns an error message on failure.
+fn save_named_presets<T: serde::Serialize>(
+    file_name: &str,
+    presets: &[(String, T)],
+) -> Result<(), String> {
+    let path = ves_media::default_app_data_dir().join(file_name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(presets).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())
 }
 
 /// How long telop/slider edits must settle before the preview engine
@@ -711,7 +793,35 @@ struct App {
     /// Last telop rendering error, shown in the status bar and the
     /// telop section until a render succeeds again.
     telop_error: Option<String>,
-    font_path_label: String,
+    /// Cached system font families (fetched on first telop edit).
+    font_families: Option<Vec<String>>,
+    font_search: String,
+    /// Cached weights for one family: (family, weights).
+    font_weights_cache: Option<(String, Vec<u16>)>,
+    /// Cached `resolved_font_label`: (family, weight, italic, label).
+    resolved_font_cache: Option<(String, u16, bool, String)>,
+    /// Real-render telop preview texture + the props/size it shows.
+    text_preview_tex: Option<egui::TextureHandle>,
+    text_preview_key: Option<(TextProps, u32, u32)>,
+    /// Debounce state for the telop preview: props waiting to render
+    /// and when they last changed.
+    text_preview_pending: Option<(TextProps, u32, u32, Instant)>,
+    text_preview_error: Option<String>,
+    /// Entrance-preset length in seconds (telop section).
+    entrance_dur: f64,
+    /// Saved telop styles / effect presets (lazily loaded JSON).
+    text_styles: Option<Vec<(String, TextProps)>>,
+    text_style_name: String,
+    effect_presets: Option<Vec<(String, Effects)>>,
+    effect_preset_name: String,
+    /// Cached bundled LUT list: (id, label).
+    builtin_luts_cache: Option<Vec<(&'static str, &'static str)>>,
+    /// Chroma-key eyedropper armed for this clip: the next program
+    /// monitor click samples the frame colour as the key colour.
+    chroma_pick_for: Option<ClipId>,
+    /// Last streamed program frame RGBA (eyedropper sampling while
+    /// playing; the paused still frame lives in `still_rgba`).
+    engine_rgba: Option<(u32, u32, Vec<u8>)>,
     proxy_entries: Vec<ProxyEntry>,
     proxy_running: Option<ProxyRunning>,
     proxy_tx: Sender<ProxyMsg>,
@@ -863,10 +973,6 @@ impl App {
         let (loader_tx, loader_rx) = std::sync::mpsc::channel();
         let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
         let settings = load_settings();
-        let font_path_label = match ves_media::resolved_font_path() {
-            Ok(path) => path.display().to_string(),
-            Err(e) => e.to_string(),
-        };
         let guides_env = std::env::var("VES_GUIDES").is_ok();
         let mut app = App {
             editor,
@@ -899,7 +1005,22 @@ impl App {
             settings,
             preview_debounce_until: None,
             telop_error: None,
-            font_path_label,
+            font_families: None,
+            font_search: String::new(),
+            font_weights_cache: None,
+            resolved_font_cache: None,
+            text_preview_tex: None,
+            text_preview_key: None,
+            text_preview_pending: None,
+            text_preview_error: None,
+            entrance_dur: 0.5,
+            text_styles: None,
+            text_style_name: String::new(),
+            effect_presets: None,
+            effect_preset_name: String::new(),
+            builtin_luts_cache: None,
+            chroma_pick_for: None,
+            engine_rgba: None,
             proxy_entries: Vec::new(),
             proxy_running: None,
             proxy_tx,
@@ -1196,8 +1317,9 @@ impl App {
                 clip: clip_id,
                 transform: clip.transform,
                 volume: clip.volume,
+                speed: clip.speed,
                 keyframes: clip.keyframes.clone(),
-                effects: clip.effects,
+                effects: clip.effects.clone(),
                 text: clip.text_props().cloned(),
                 last_change: Instant::now(),
             });
@@ -1246,8 +1368,9 @@ impl App {
         if let Some(clip) = self.editor.project.clip_mut(snap.clip) {
             clip.transform = snap.transform;
             clip.volume = snap.volume;
+            clip.speed = snap.speed;
             clip.keyframes = snap.keyframes.clone();
-            clip.effects = snap.effects;
+            clip.effects = snap.effects.clone();
             if let (ClipKind::Text(props), Some(orig)) = (&mut clip.kind, &snap.text) {
                 *props = orig.clone();
             }
@@ -1261,6 +1384,23 @@ impl App {
             let r = self.editor.set_clip_volume(snap.clip, final_clip.volume);
             any |= self.report(r, "").is_some();
         }
+        // Static speed (速度 prop row with no speed keyframes): go
+        // through set_speed so the duration adjusts to keep the
+        // source range. It rescales keyframe times, so when it
+        // fires, the keyframes are replaced wholesale below instead
+        // of diffed per keyframe.
+        let speed_changed = (final_clip.speed - snap.speed).abs() > 1e-12;
+        if speed_changed {
+            let r = self.editor.set_speed(snap.clip, final_clip.speed);
+            any |= self.report(r, "").is_some();
+            self.prop_for = None;
+        }
+        if speed_changed && final_clip.keyframes != snap.keyframes {
+            let r = self
+                .editor
+                .set_clip_keyframes(snap.clip, final_clip.keyframes.clone());
+            any |= self.report(r, "").is_some();
+        }
         for prop in [
             KeyframeProp::PosX,
             KeyframeProp::PosY,
@@ -1268,7 +1408,11 @@ impl App {
             KeyframeProp::Rotation,
             KeyframeProp::Opacity,
             KeyframeProp::Volume,
+            KeyframeProp::Speed,
         ] {
+            if speed_changed {
+                break;
+            }
             let orig = snap.keyframes.get(prop);
             let fin = final_clip.keyframes.get(prop);
             if orig == fin {
@@ -1293,7 +1437,9 @@ impl App {
             }
         }
         if final_clip.effects != snap.effects {
-            let r = self.editor.set_effects(snap.clip, final_clip.effects);
+            let r = self
+                .editor
+                .set_effects(snap.clip, final_clip.effects.clone());
             any |= self.report(r, "").is_some();
         }
         if let (Some(fin_text), Some(orig_text)) = (final_clip.text_props(), &snap.text) {
@@ -1327,6 +1473,10 @@ impl App {
                     KeyframeProp::Rotation => clip.transform.rotation_deg = value,
                     KeyframeProp::Opacity => clip.transform.opacity = value.clamp(0.0, 1.0),
                     KeyframeProp::Volume => clip.volume = value.max(0.0),
+                    // Static speed; the commit replays it through
+                    // set_speed (duration adjustment) — see
+                    // commit_snapshot.
+                    KeyframeProp::Speed => clip.speed = value.clamp(MIN_SPEED, MAX_SPEED),
                 }
             } else {
                 let interp = clip
@@ -1339,6 +1489,7 @@ impl App {
                 let v = match prop {
                     KeyframeProp::Opacity => value.clamp(0.0, 1.0),
                     KeyframeProp::Scale | KeyframeProp::Volume => value.max(0.0),
+                    KeyframeProp::Speed => value.clamp(MIN_SPEED, MAX_SPEED),
                     _ => value,
                 };
                 clip.keyframes.set(prop, rel, v, interp);
@@ -1381,9 +1532,14 @@ impl App {
         self.snapshot_clip(clip_id);
         if let Some(clip) = self.editor.project.clip_mut(clip_id) {
             if let ClipKind::Text(p) = &mut clip.kind {
+                // Style templates carry no text/animation
+                // (style_template strips both), so applying a style
+                // keeps the clip's own text and animation.
                 let text = std::mem::take(&mut p.text);
+                let animation = p.animation;
                 *p = template;
                 p.text = text;
+                p.animation = animation;
             }
             if let Some(tr) = transform {
                 clip.transform.x = tr.x;
@@ -1431,6 +1587,106 @@ impl App {
             },
         );
         self.selected_prop = KeyframeProp::Opacity;
+    }
+
+    /// Whole-clip entrance preset: generates keyframes at the clip
+    /// head over `duration` seconds and applies them with
+    /// `set_clip_keyframes` (one undo step). Only the target
+    /// properties near the head are overwritten — keyframes of other
+    /// properties, and target-property keyframes after the entrance,
+    /// are kept. The value each property lands on is whatever it
+    /// evaluates to at the entrance end, so an already-keyframed
+    /// clip keeps its shape after the entrance.
+    fn apply_entrance_preset(&mut self, clip_id: ClipId, kind: EntranceKind, duration: f64) {
+        self.commit_snapshot();
+        let Some((_, clip)) = self
+            .editor
+            .project
+            .find_clip(clip_id)
+            .map(|(t, c)| (t.id, c.clone()))
+        else {
+            return;
+        };
+        let dur = duration.clamp(0.05, clip.duration.max(0.05));
+        let (w, h) = (
+            self.editor.project.width as f64,
+            self.editor.project.height as f64,
+        );
+        // (property, start value as a function of the landing value,
+        // interpolation of the head keyframe)
+        let targets: Vec<(KeyframeProp, f64, Interp)> = {
+            let land = |prop: KeyframeProp| eval_prop(&clip, prop, dur);
+            match kind {
+                EntranceKind::Pop => vec![
+                    (KeyframeProp::Scale, 0.0, Interp::Back),
+                    (KeyframeProp::Opacity, 0.0, Interp::EaseOut),
+                ],
+                EntranceKind::SlideFromTop => vec![(
+                    KeyframeProp::PosY,
+                    land(KeyframeProp::PosY) - h * 0.5,
+                    Interp::EaseOut,
+                )],
+                EntranceKind::SlideFromBottom => vec![(
+                    KeyframeProp::PosY,
+                    land(KeyframeProp::PosY) + h * 0.5,
+                    Interp::EaseOut,
+                )],
+                EntranceKind::SlideFromLeft => vec![(
+                    KeyframeProp::PosX,
+                    land(KeyframeProp::PosX) - w * 0.5,
+                    Interp::EaseOut,
+                )],
+                EntranceKind::SlideFromRight => vec![(
+                    KeyframeProp::PosX,
+                    land(KeyframeProp::PosX) + w * 0.5,
+                    Interp::EaseOut,
+                )],
+                EntranceKind::BounceIn => vec![
+                    (
+                        KeyframeProp::PosY,
+                        land(KeyframeProp::PosY) - h * 0.5,
+                        Interp::Bounce,
+                    ),
+                    (KeyframeProp::Opacity, 0.0, Interp::EaseOut),
+                ],
+                EntranceKind::FadeIn => {
+                    vec![(KeyframeProp::Opacity, 0.0, Interp::EaseInOut)]
+                }
+                EntranceKind::RotateIn => vec![
+                    (
+                        KeyframeProp::Rotation,
+                        land(KeyframeProp::Rotation) - 180.0,
+                        Interp::EaseOut,
+                    ),
+                    (KeyframeProp::Scale, 0.0, Interp::Back),
+                    (KeyframeProp::Opacity, 0.0, Interp::EaseOut),
+                ],
+            }
+        };
+        let mut keyframes = clip.keyframes.clone();
+        for (prop, start_v, interp) in &targets {
+            let land_v = eval_prop(&clip, *prop, dur);
+            // Drop existing keyframes inside the entrance window
+            // (the landing keyframe at `dur` is rewritten below).
+            keyframes
+                .get_mut(*prop)
+                .retain(|k| k.t > dur + ves_core::EPS);
+            keyframes.set(*prop, 0.0, *start_v, *interp);
+            keyframes.set(*prop, dur, land_v, Interp::Linear);
+        }
+        let result = self.editor.set_clip_keyframes(clip_id, keyframes);
+        if self
+            .report(
+                result,
+                &format!("{}（{dur:.2}秒）を付けました", kind.label()),
+            )
+            .is_some()
+        {
+            if let Some((prop, _, _)) = targets.first() {
+                self.selected_prop = *prop;
+                self.selected_kf = Some((*prop, 0.0));
+            }
+        }
     }
 
     // ---------- thumbnails & waveforms (background loaders) ----------
@@ -2472,6 +2728,9 @@ impl App {
                     [frame.width as usize, frame.height as usize],
                     &frame.rgba,
                 ));
+                // Keep the raw frame for chroma-key eyedropper
+                // sampling while playing.
+                self.engine_rgba = Some((frame.width, frame.height, frame.rgba.clone()));
                 new_pts = pts;
             }
         }
@@ -4766,7 +5025,11 @@ impl App {
         }
 
         self.draw_monitor_guides(&painter, project_rect);
-        if direct {
+        if self.chroma_pick_for.is_some() {
+            // Eyedropper armed: the next click samples the key
+            // colour instead of dragging the selected clip.
+            self.eyedropper_overlay(ui, project_rect);
+        } else if direct {
             self.monitor_overlay(ui, project_rect, scale);
         }
         // Centre snap guide lines while dragging (above overlay).
@@ -4788,6 +5051,95 @@ impl App {
                 ],
                 egui::Stroke::new(1.5, snap_colour),
             );
+        }
+    }
+
+    /// Chroma-key eyedropper: while armed, a click on the program
+    /// monitor samples that pixel of the current program frame
+    /// (streamed frame while playing, still frame while paused) as
+    /// the clip's key colour and enables the key. Right-click
+    /// cancels. When no frame buffer is available yet, the mode
+    /// stays armed and the status line says so.
+    fn eyedropper_overlay(&mut self, ui: &mut egui::Ui, project_rect: egui::Rect) {
+        let response = ui.interact(
+            project_rect,
+            egui::Id::new("program_monitor_eyedropper"),
+            egui::Sense::click(),
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        let painter = ui.painter_at(project_rect);
+        let hint = "スポイト: キー色にしたい背景をクリック（右クリックで取消）";
+        let font = egui::FontId::proportional(12.0);
+        let galley = painter.layout_no_wrap(hint.to_string(), font.clone(), TEXT);
+        let text_rect = egui::Rect::from_min_size(
+            project_rect.left_top() + egui::vec2(6.0, 6.0),
+            galley.size(),
+        );
+        painter.rect_filled(
+            text_rect.expand(4.0),
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+        );
+        painter.text(text_rect.min, egui::Align2::LEFT_TOP, hint, font, TEXT);
+        if response.secondary_clicked() {
+            self.chroma_pick_for = None;
+            self.set_status("スポイトを取消しました");
+            return;
+        }
+        if !response.clicked() {
+            return;
+        }
+        let (Some(clip_id), Some(pos)) = (self.chroma_pick_for, response.interact_pointer_pos())
+        else {
+            return;
+        };
+        // Current program frame: streamed while playing, still
+        // while paused; fall back to whichever buffer exists.
+        let frame = if self.playing {
+            self.engine_rgba.clone().or_else(|| self.still_rgba.clone())
+        } else if self.still_valid() {
+            // Revision + playhead match, so the buffer is the frame
+            // currently on screen (not a pre-edit leftover).
+            self.still_rgba.clone()
+        } else {
+            None
+        };
+        let sampled = frame.and_then(|(w, h, rgba)| {
+            if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+                return None;
+            }
+            let u = ((pos.x - project_rect.left()) / project_rect.width()).clamp(0.0, 0.999);
+            let v = ((pos.y - project_rect.top()) / project_rect.height()).clamp(0.0, 0.999);
+            let x = (u * w as f32) as usize;
+            let y = (v * h as f32) as usize;
+            let i = (y * w as usize + x) * 4;
+            Some([rgba[i], rgba[i + 1], rgba[i + 2]])
+        });
+        match sampled {
+            Some(colour) => {
+                self.chroma_pick_for = None;
+                self.commit_snapshot();
+                if let Some((_, clip)) = self.editor.project.find_clip(clip_id) {
+                    let mut fx = clip.effects.clone();
+                    fx.chroma.color = colour;
+                    fx.chroma.enabled = true;
+                    let result = self.editor.set_effects(clip_id, fx);
+                    self.report(
+                        result,
+                        &format!(
+                            "キー色をスポイトで取得しました: #{:02X}{:02X}{:02X}",
+                            colour[0], colour[1], colour[2]
+                        ),
+                    );
+                } else {
+                    self.set_status("スポイト対象のクリップが見つかりません");
+                }
+            }
+            None => {
+                self.set_status(
+                    "現在のフレームを取得できないためスポイトできません。再生を止めてフレームが表示されてから、もう一度クリックしてください",
+                );
+            }
         }
     }
 
@@ -5283,9 +5635,9 @@ impl App {
                 .find(|k| (k.t - t).abs() <= ves_core::EPS)
                 .map(|k| (k.t, k.v, k.interp))
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("補間:");
-            for interp in [Interp::Linear, Interp::Hold, Interp::Smooth] {
+            for interp in Interp::ALL {
                 let on = sel_interp.map(|(_, _, i)| i == interp).unwrap_or(false);
                 let btn = egui::Button::new(interp_label(interp)).fill(if on {
                     ACCENT
@@ -5470,13 +5822,303 @@ impl App {
                 .editor
                 .project
                 .find_clip(clip_id)
-                .map(|(_, c)| c.effects)
+                .map(|(_, c)| c.effects.clone())
                 .unwrap_or_default();
             set(&mut fx, v);
             self.live_set_effects(clip_id, fx);
         }
         if resp.drag_stopped() || resp.lost_focus() {
             self.commit_snapshot();
+        }
+    }
+
+    /// LUT picker (なし / bundled LUTs / custom `.cube` file) plus
+    /// intensity. Shown on both the edit and colour pages (it is a
+    /// colour look).
+    fn lut_controls(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        let id = clip.id;
+        if self.builtin_luts_cache.is_none() {
+            self.builtin_luts_cache = Some(ves_media::builtin_luts());
+        }
+        let luts = self.builtin_luts_cache.clone().unwrap_or_default();
+        let current = clip.effects.lut.clone();
+        let selected_label = if current.is_empty() {
+            "なし".to_string()
+        } else if let Some(builtin_id) = current.strip_prefix("builtin:") {
+            luts.iter()
+                .find(|(lid, _)| *lid == builtin_id)
+                .map(|(_, label)| label.to_string())
+                .unwrap_or_else(|| current.clone())
+        } else {
+            Path::new(&current)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| current.clone())
+        };
+        let mut pick_custom = false;
+        ui.horizontal(|ui| {
+            ui.label("LUT:");
+            egui::ComboBox::from_id_salt(("lut_picker", id.0))
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(current.is_empty(), "なし").clicked()
+                        && !current.is_empty()
+                    {
+                        let mut fx = clip.effects.clone();
+                        fx.lut = String::new();
+                        self.live_set_effects(id, fx);
+                        self.commit_snapshot();
+                    }
+                    for (lid, label) in &luts {
+                        let value = format!("builtin:{lid}");
+                        if ui.selectable_label(current == value, *label).clicked()
+                            && current != value
+                        {
+                            let mut fx = clip.effects.clone();
+                            fx.lut = value;
+                            self.live_set_effects(id, fx);
+                            self.commit_snapshot();
+                        }
+                    }
+                    if ui.selectable_label(false, "カスタムファイル…").clicked() {
+                        // Open the file dialog after the combo popup
+                        // closes (below), not from inside it.
+                        pick_custom = true;
+                    }
+                });
+        });
+        if pick_custom {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("LUTファイル（.cube）を選ぶ")
+                .add_filter("LUT", &["cube"])
+                .pick_file()
+            {
+                let mut fx = clip.effects.clone();
+                fx.lut = path.to_string_lossy().into_owned();
+                self.live_set_effects(id, fx);
+                self.commit_snapshot();
+                self.set_status(format!("LUTを設定しました: {}", path.display()));
+            }
+        }
+        if !current.is_empty() {
+            if !current.starts_with("builtin:") {
+                ui.label(egui::RichText::new(&current).size(10.0).color(TEXT_DIM));
+            }
+            self.fx_slider(
+                ui,
+                id,
+                "LUTの強さ",
+                0.0..=1.0,
+                |e| e.lut_intensity,
+                |e, v| e.lut_intensity = v,
+            );
+        }
+    }
+
+    /// Chroma-key controls (edit page only): toggle, key colour,
+    /// eyedropper, similarity/blend, despill.
+    fn chroma_controls(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        let id = clip.id;
+        ui.separator();
+        ui.label("クロマキー（グリーンバック合成）");
+        let mut enabled = clip.effects.chroma.enabled;
+        if ui.checkbox(&mut enabled, "クロマキー有効").changed() {
+            let mut fx = clip.effects.clone();
+            fx.chroma.enabled = enabled;
+            self.live_set_effects(id, fx);
+            self.commit_snapshot();
+        }
+        ui.horizontal(|ui| {
+            ui.label("キー色:");
+            let c = clip.effects.chroma.color;
+            let mut colour = rgba_to_color([c[0], c[1], c[2], 255]);
+            let r = ui.color_edit_button_srgba(&mut colour);
+            if r.changed() {
+                let mut fx = clip.effects.clone();
+                fx.chroma.color = [colour.r(), colour.g(), colour.b()];
+                self.live_set_effects(id, fx);
+            }
+            let picking = self.chroma_pick_for == Some(id);
+            let btn = egui::Button::new(if picking {
+                "スポイト中…（取消）"
+            } else {
+                "スポイト"
+            })
+            .fill(if picking {
+                ACCENT
+            } else {
+                egui::Color32::from_rgb(51, 51, 51)
+            });
+            if ui.add(btn).clicked() {
+                if picking {
+                    self.chroma_pick_for = None;
+                    self.set_status("スポイトを取消しました");
+                } else {
+                    self.chroma_pick_for = Some(id);
+                    self.set_status(
+                        "スポイト: プログラムモニタでキー色にしたい背景をクリックしてください",
+                    );
+                }
+            }
+        });
+        if clip.effects.chroma.enabled {
+            self.fx_slider(
+                ui,
+                id,
+                "類似度",
+                0.01..=1.0,
+                |e| e.chroma.similarity,
+                |e, v| e.chroma.similarity = v,
+            );
+            self.fx_slider(
+                ui,
+                id,
+                "ブレンド",
+                0.0..=1.0,
+                |e| e.chroma.blend,
+                |e, v| e.chroma.blend = v,
+            );
+            let mut despill = clip.effects.chroma.despill;
+            if ui
+                .checkbox(&mut despill, "色かぶり除去（despill）")
+                .changed()
+            {
+                let mut fx = clip.effects.clone();
+                fx.chroma.despill = despill;
+                self.live_set_effects(id, fx);
+                self.commit_snapshot();
+            }
+        }
+    }
+
+    /// Named effect presets (`effect_presets.json` in the app data
+    /// folder): save the clip's whole Effects, apply, delete.
+    fn effect_preset_controls(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        let id = clip.id;
+        if self.effect_presets.is_none() {
+            self.effect_presets = Some(load_named_presets("effect_presets.json"));
+        }
+        // Take the list out so rows can mutate `self` freely.
+        let mut presets = self.effect_presets.take().unwrap_or_default();
+        ui.separator();
+        ui.label("エフェクトプリセット");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.effect_preset_name)
+                    .hint_text("プリセット名")
+                    .desired_width(150.0),
+            );
+            if ui.button("現在の設定を保存").clicked() {
+                let name = self.effect_preset_name.trim().to_string();
+                if name.is_empty() {
+                    self.set_status("プリセット名を入力してください");
+                } else {
+                    let fx = self
+                        .editor
+                        .project
+                        .find_clip(id)
+                        .map(|(_, c)| c.effects.clone())
+                        .unwrap_or_else(|| clip.effects.clone());
+                    if let Some(entry) = presets.iter_mut().find(|(n, _)| *n == name) {
+                        entry.1 = fx;
+                    } else {
+                        presets.push((name.clone(), fx));
+                    }
+                    match save_named_presets("effect_presets.json", &presets) {
+                        Ok(()) => {
+                            self.set_status(format!("エフェクトプリセットを保存しました: {name}"))
+                        }
+                        Err(e) => self.set_status(format!("プリセットを保存できませんでした: {e}")),
+                    }
+                }
+            }
+        });
+        let mut apply: Option<usize> = None;
+        let mut delete: Option<usize> = None;
+        for (i, (name, _)) in presets.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                if ui.small_button("適用").clicked() {
+                    apply = Some(i);
+                }
+                if ui.small_button("削除").clicked() {
+                    delete = Some(i);
+                }
+            });
+        }
+        if presets.is_empty() {
+            ui.label(
+                egui::RichText::new("保存済みプリセットはありません")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+        }
+        if let Some(i) = apply {
+            let (name, fx) = presets[i].clone();
+            self.commit_snapshot();
+            let result = self.editor.set_effects(id, fx);
+            self.report(
+                result,
+                &format!("エフェクトプリセットを適用しました: {name}"),
+            );
+        }
+        if let Some(i) = delete {
+            let (name, _) = presets.remove(i);
+            match save_named_presets("effect_presets.json", &presets) {
+                Ok(()) => self.set_status(format!("エフェクトプリセットを削除しました: {name}")),
+                Err(e) => self.set_status(format!("プリセットを保存できませんでした: {e}")),
+            }
+        }
+        self.effect_presets = Some(presets);
+    }
+
+    /// Reverse playback + freeze frame, next to the speed slider.
+    fn reverse_freeze_controls(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        let id = clip.id;
+        ui.horizontal(|ui| {
+            let mut reverse = clip.reverse;
+            if ui.checkbox(&mut reverse, "逆再生").changed() {
+                self.commit_snapshot();
+                let result = self.editor.set_reverse(id, reverse);
+                self.report(
+                    result,
+                    if reverse {
+                        "逆再生を有効にしました"
+                    } else {
+                        "逆再生を解除しました"
+                    },
+                );
+            }
+            match clip.freeze_at {
+                Some(frozen) => {
+                    ui.label(format!("フリーズ中（ソース {frozen:.2}秒）"));
+                    if ui.button("フリーズ解除").clicked() {
+                        self.commit_snapshot();
+                        let result = self.editor.set_freeze(id, None);
+                        self.report(result, "フリーズを解除しました");
+                    }
+                }
+                None => {
+                    if ui.button("現在位置でフリーズ").clicked() {
+                        // Source time shown at the playhead (clamped
+                        // to the clip when the playhead is outside).
+                        let rel = (self.playhead - clip.timeline_start).clamp(0.0, clip.duration);
+                        let source_t = clip.source_time_at(clip.timeline_start + rel);
+                        self.commit_snapshot();
+                        let result = self.editor.set_freeze(id, Some(source_t));
+                        self.report(
+                            result,
+                            &format!("フリーズしました（ソース {source_t:.2}秒）"),
+                        );
+                    }
+                }
+            }
+        });
+        if clip.duration > 30.0 {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 170, 60),
+                "長いクリップの逆再生はメモリを使います",
+            );
         }
     }
 
@@ -5524,6 +6166,10 @@ impl App {
             |e, v| e.tint = v,
         );
         if colour_only {
+            // Colour page: colour correction + colour looks only
+            // (LUT / vignette / grain). Keying and distortion
+            // effects (chroma, mosaic, RGB shift, fisheye) live on
+            // the edit page.
             ui.separator();
             ui.label("リフト（シャドウ）");
             for (i, name) in ["R", "G", "B"].iter().enumerate() {
@@ -5558,9 +6204,27 @@ impl App {
                     move |e, v| e.gain[i] = v,
                 );
             }
+            ui.separator();
+            self.lut_controls(ui, clip);
+            self.fx_slider(
+                ui,
+                id,
+                "ビネット",
+                0.0..=1.0,
+                |e| e.vignette,
+                |e, v| e.vignette = v,
+            );
+            self.fx_slider(
+                ui,
+                id,
+                "グレイン",
+                0.0..=100.0,
+                |e| e.grain,
+                |e, v| e.grain = v,
+            );
             if ui.button("カラーをリセット").clicked() {
                 self.snapshot_clip(id);
-                let mut fx = clip.effects;
+                let mut fx = clip.effects.clone();
                 let d = Effects::default();
                 fx.brightness = d.brightness;
                 fx.contrast = d.contrast;
@@ -5570,9 +6234,14 @@ impl App {
                 fx.lift = d.lift;
                 fx.gamma = d.gamma;
                 fx.gain = d.gain;
+                fx.lut = d.lut;
+                fx.lut_intensity = d.lut_intensity;
+                fx.vignette = d.vignette;
+                fx.grain = d.grain;
                 self.live_set_effects(id, fx);
                 self.commit_snapshot();
             }
+            self.effect_preset_controls(ui, clip);
             return;
         }
         self.fx_slider(ui, id, "ぼかし", 0.0..=50.0, |e| e.blur, |e, v| e.blur = v);
@@ -5583,6 +6252,49 @@ impl App {
             0.0..=3.0,
             |e| e.sharpen,
             |e, v| e.sharpen = v,
+        );
+        self.chroma_controls(ui, clip);
+        ui.separator();
+        self.lut_controls(ui, clip);
+        self.fx_slider(
+            ui,
+            id,
+            "ビネット",
+            0.0..=1.0,
+            |e| e.vignette,
+            |e, v| e.vignette = v,
+        );
+        self.fx_slider(
+            ui,
+            id,
+            "グレイン",
+            0.0..=100.0,
+            |e| e.grain,
+            |e, v| e.grain = v,
+        );
+        self.fx_slider(
+            ui,
+            id,
+            "モザイク",
+            0.0..=200.0,
+            |e| e.mosaic,
+            |e, v| e.mosaic = v,
+        );
+        self.fx_slider(
+            ui,
+            id,
+            "RGBずらし",
+            0.0..=100.0,
+            |e| e.rgb_shift,
+            |e, v| e.rgb_shift = v,
+        );
+        self.fx_slider(
+            ui,
+            id,
+            "魚眼",
+            -1.0..=1.0,
+            |e| e.fisheye,
+            |e, v| e.fisheye = v,
         );
         ui.horizontal(|ui| {
             let mut fh = clip.effects.flip_h;
@@ -5595,7 +6307,7 @@ impl App {
                 changed = true;
             }
             if changed {
-                let mut fx = clip.effects;
+                let mut fx = clip.effects.clone();
                 fx.flip_h = fh;
                 fx.flip_v = fv;
                 self.live_set_effects(id, fx);
@@ -5634,7 +6346,7 @@ impl App {
                         .editor
                         .project
                         .find_clip(id)
-                        .map(|(_, c)| c.effects)
+                        .map(|(_, c)| c.effects.clone())
                         .unwrap_or_default();
                     set(&mut fx, v);
                     self.live_set_effects(id, fx);
@@ -5690,6 +6402,16 @@ impl App {
                     }
                 }
             });
+            if clip.has_speed_ramp() {
+                ui.label(
+                    egui::RichText::new(
+                        "速度キーフレーム有効中（トランスフォーム欄の「速度」で編集）",
+                    )
+                    .size(11.0)
+                    .color(ACCENT),
+                );
+            }
+            self.reverse_freeze_controls(ui, clip);
         }
         ui.separator();
         ui.label("音声フェード（秒）");
@@ -5710,126 +6432,827 @@ impl App {
                 self.report(r, "フェードを設定しました");
             }
         }
+        self.effect_preset_controls(ui, clip);
+    }
+
+    /// One telop slider row, following the snapshot live-edit flow:
+    /// live mutate while dragging (debounced preview), commit on
+    /// release / focus loss.
+    fn text_slider(
+        &mut self,
+        ui: &mut egui::Ui,
+        clip_id: ClipId,
+        props: &TextProps,
+        label: &str,
+        range: std::ops::RangeInclusive<f64>,
+        get: impl Fn(&TextProps) -> f64,
+        set: impl Fn(&mut TextProps, f64),
+    ) {
+        let mut v = get(props);
+        let resp = ui.add(egui::Slider::new(&mut v, range).text(label));
+        if resp.changed() {
+            let mut p = props.clone();
+            set(&mut p, v);
+            self.live_set_text(clip_id, p);
+        }
+        if resp.drag_stopped() || resp.lost_focus() {
+            self.commit_snapshot();
+        }
+    }
+
+    /// One telop colour row (live edit; the idle commit settles it,
+    /// like the existing colour pickers).
+    fn text_colour(
+        &mut self,
+        ui: &mut egui::Ui,
+        clip_id: ClipId,
+        props: &TextProps,
+        label: &str,
+        get: fn(&TextProps) -> [u8; 4],
+        set: fn(&mut TextProps, [u8; 4]),
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let mut colour = rgba_to_color(get(props));
+            let r = ui.color_edit_button_srgba(&mut colour);
+            if r.changed() {
+                let mut p = props.clone();
+                set(&mut p, color_to_rgba(colour));
+                self.live_set_text(clip_id, p);
+            }
+        });
+    }
+
+    /// `resolved_font_label` with a small cache so the telop section
+    /// does not re-resolve the font every frame.
+    fn resolved_font_label_cached(&mut self, props: &TextProps) -> String {
+        let key = (props.font_family.clone(), props.font_weight, props.italic);
+        if let Some((family, weight, italic, label)) = &self.resolved_font_cache {
+            if *family == key.0 && *weight == key.1 && *italic == key.2 {
+                return label.clone();
+            }
+        }
+        let label = ves_media::resolved_font_label(props);
+        self.resolved_font_cache = Some((key.0, key.1, key.2, label.clone()));
+        label
+    }
+
+    /// Real-render telop preview: `render_text_rgba` into an egui
+    /// texture over a checkerboard (transparency), regenerated
+    /// ~400ms after the props settle. Rendered at up to 960px wide
+    /// (style metrics scaled to match) instead of full project
+    /// resolution — at panel size the difference is invisible and
+    /// 4K projects stay responsive.
+    fn text_preview(&mut self, ui: &mut egui::Ui, props: &TextProps) {
+        ui.label("プレビュー（実レンダリング）");
+        let (pw, ph) = (
+            self.editor.project.width.max(2),
+            self.editor.project.height.max(2),
+        );
+        let target_w = pw.min(960);
+        let scale = target_w as f64 / pw as f64;
+        let target_h = ((ph as f64 * scale).round() as u32).max(2);
+        if props.text.trim().is_empty() {
+            ui.label(
+                egui::RichText::new("テキストが空です")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+            return;
+        }
+        let key = (props.clone(), target_w, target_h);
+        if self.text_preview_key.as_ref() != Some(&key) {
+            let pending_matches = self
+                .text_preview_pending
+                .as_ref()
+                .map(|(p, w, h, _)| p == &key.0 && *w == target_w && *h == target_h)
+                .unwrap_or(false);
+            if !pending_matches {
+                self.text_preview_pending =
+                    Some((key.0.clone(), target_w, target_h, Instant::now()));
+            }
+            let since = self
+                .text_preview_pending
+                .as_ref()
+                .map(|(_, _, _, at)| at.elapsed())
+                .unwrap_or_default();
+            if since >= PREVIEW_DEBOUNCE {
+                // Scale the style metrics with the canvas so the
+                // layout matches the full-resolution render.
+                let mut scaled = props.clone();
+                scaled.font_size *= scale;
+                scaled.tracking *= scale;
+                for layer in &mut scaled.outlines {
+                    layer.width *= scale;
+                }
+                scaled.shadow_offset_x *= scale;
+                scaled.shadow_offset_y *= scale;
+                scaled.shadow_blur *= scale;
+                scaled.bg_padding *= scale;
+                scaled.bg_radius *= scale;
+                match ves_media::render_text_rgba(&scaled, target_w, target_h) {
+                    Ok((w, h, rgba)) => {
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba,
+                        );
+                        match &mut self.text_preview_tex {
+                            Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                            None => {
+                                self.text_preview_tex = Some(ui.ctx().load_texture(
+                                    "telop-preview",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        self.text_preview_error = None;
+                    }
+                    Err(e) => {
+                        self.text_preview_error = Some(e.to_string());
+                    }
+                }
+                // Record the attempt either way so a failing render
+                // is not retried until the props change again.
+                self.text_preview_key = Some(key);
+                self.text_preview_pending = None;
+            } else {
+                ui.ctx().request_repaint_after(PREVIEW_DEBOUNCE - since);
+            }
+        }
+        if let Some(err) = &self.text_preview_error {
+            ui.colored_label(
+                egui::Color32::from_rgb(220, 80, 80),
+                format!("プレビュー描画エラー: {err}"),
+            );
+        }
+        // Checkerboard + texture, fitted into the panel width with
+        // the height capped (vertical projects).
+        let avail_w = ui.available_width();
+        let aspect = pw as f32 / ph as f32;
+        let mut disp_w = avail_w;
+        let mut disp_h = disp_w / aspect;
+        if disp_h > 260.0 {
+            disp_h = 260.0;
+            disp_w = disp_h * aspect;
+        }
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, disp_h), egui::Sense::hover());
+        let img_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(disp_w, disp_h));
+        let painter = ui.painter_at(img_rect);
+        let cell = 10.0;
+        let mut y = img_rect.top();
+        let mut row = 0;
+        while y < img_rect.bottom() {
+            let mut x = img_rect.left();
+            let mut col = 0;
+            while x < img_rect.right() {
+                let colour = if (row + col) % 2 == 0 {
+                    egui::Color32::from_rgb(70, 70, 70)
+                } else {
+                    egui::Color32::from_rgb(45, 45, 45)
+                };
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x, y),
+                        egui::pos2(
+                            (x + cell).min(img_rect.right()),
+                            (y + cell).min(img_rect.bottom()),
+                        ),
+                    ),
+                    0.0,
+                    colour,
+                );
+                x += cell;
+                col += 1;
+            }
+            y += cell;
+            row += 1;
+        }
+        if let Some(tex) = &self.text_preview_tex {
+            painter.image(
+                tex.id(),
+                img_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        painter.rect_stroke(img_rect, 0.0, egui::Stroke::new(1.0, BORDER));
+    }
+
+    /// Saved telop styles (`text_styles.json` in the app data
+    /// folder): save the current style (via `style_template`), apply,
+    /// delete. Applying keeps the clip's text and animation.
+    fn text_style_controls(&mut self, ui: &mut egui::Ui, clip: &Clip, props: &TextProps) {
+        if self.text_styles.is_none() {
+            self.text_styles = Some(load_named_presets("text_styles.json"));
+        }
+        let mut styles = self.text_styles.take().unwrap_or_default();
+        ui.separator();
+        ui.label("マイスタイル");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.text_style_name)
+                    .hint_text("スタイル名")
+                    .desired_width(150.0),
+            );
+            if ui.button("現在のスタイルを保存").clicked() {
+                let name = self.text_style_name.trim().to_string();
+                if name.is_empty() {
+                    self.set_status("スタイル名を入力してください");
+                } else {
+                    let template = self
+                        .editor
+                        .project
+                        .find_clip(clip.id)
+                        .and_then(|(_, c)| c.text_props().cloned())
+                        .unwrap_or_else(|| props.clone())
+                        .style_template();
+                    if let Some(entry) = styles.iter_mut().find(|(n, _)| *n == name) {
+                        entry.1 = template;
+                    } else {
+                        styles.push((name.clone(), template));
+                    }
+                    match save_named_presets("text_styles.json", &styles) {
+                        Ok(()) => self.set_status(format!("スタイルを保存しました: {name}")),
+                        Err(e) => self.set_status(format!("スタイルを保存できませんでした: {e}")),
+                    }
+                }
+            }
+        });
+        let mut apply: Option<usize> = None;
+        let mut delete: Option<usize> = None;
+        for (i, (name, _)) in styles.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                if ui.small_button("適用").clicked() {
+                    apply = Some(i);
+                }
+                if ui.small_button("削除").clicked() {
+                    delete = Some(i);
+                }
+            });
+        }
+        if styles.is_empty() {
+            ui.label(
+                egui::RichText::new("保存済みスタイルはありません")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+        }
+        if let Some(i) = apply {
+            let (name, template) = styles[i].clone();
+            self.apply_text_preset(clip.id, template, None, &name);
+        }
+        if let Some(i) = delete {
+            let (name, _) = styles.remove(i);
+            match save_named_presets("text_styles.json", &styles) {
+                Ok(()) => self.set_status(format!("スタイルを削除しました: {name}")),
+                Err(e) => self.set_status(format!("スタイルを保存できませんでした: {e}")),
+            }
+        }
+        self.text_styles = Some(styles);
     }
 
     fn text_section(&mut self, ui: &mut egui::Ui, clip: &Clip) {
         let Some(props) = clip.text_props().cloned() else {
             return;
         };
+        let id = clip.id;
         ui.heading("テロップ");
-        // Resolved font (small) + last rendering error, so a font
-        // problem is visible where the telop is edited.
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("フォント: {}", self.font_path_label))
-                    .size(10.0)
-                    .color(TEXT_DIM),
-            );
-            if ui.small_button("再確認").clicked() {
-                self.font_path_label = match ves_media::resolved_font_path() {
-                    Ok(path) => path.display().to_string(),
-                    Err(e) => e.to_string(),
-                };
-            }
-        });
         if let Some(err) = &self.telop_error {
             ui.colored_label(
                 egui::Color32::from_rgb(220, 80, 80),
                 format!("テロップエラー: {err}（直前の表示を維持しています）"),
             );
         }
-        if self.text_buf_for != Some(clip.id) {
+        if self.text_buf_for != Some(id) {
             self.text_buf = props.text.clone();
-            self.text_buf_for = Some(clip.id);
+            self.text_buf_for = Some(id);
         }
         let resp = ui.add(
             egui::TextEdit::multiline(&mut self.text_buf)
                 .desired_rows(3)
-                .hint_text("テロップのテキスト"),
+                .hint_text("テロップのテキスト（ルビは ｜漢字《かんじ》）"),
         );
         if resp.changed() {
             let mut p = props.clone();
             p.text = self.text_buf.clone();
             // Debounced: preview restarts ~400ms after typing stops.
-            self.live_set_text(clip.id, p);
+            self.live_set_text(id, p);
         }
         if resp.lost_focus() {
             self.commit_snapshot();
         }
-        // Style presets (one click, keeps the text).
+        self.text_preview(ui, &props);
+
+        // Built-in style presets (one click, keeps the text).
         ui.label("プリセット:");
         ui.horizontal_wrapped(|ui| {
             let scale = self.editor.project.height as f64 / 1080.0;
             for (name, mut template) in ves_core::text_presets() {
                 if ui.button(name).clicked() {
                     template.font_size *= scale;
-                    self.apply_text_preset(clip.id, template, None, name);
+                    self.apply_text_preset(id, template, None, name);
                 }
             }
             if ui.button("字幕風（下部中央・半透明背景）").clicked() {
                 let (template, transform) = ves_core::default_subtitle_style(&self.editor.project);
                 self.apply_text_preset(
-                    clip.id,
+                    id,
                     template,
                     Some(transform),
                     "字幕風（下部中央・半透明背景）",
                 );
             }
         });
+
+        // Whole-clip entrance presets + the existing quick fades.
+        ui.label("全体プリセット（登場）:");
+        ui.horizontal(|ui| {
+            ui.label("長さ（秒）:");
+            ui.add(
+                egui::DragValue::new(&mut self.entrance_dur)
+                    .speed(0.05)
+                    .range(0.1..=3.0),
+            );
+        });
+        let entrance_dur = self.entrance_dur;
+        ui.horizontal_wrapped(|ui| {
+            for kind in [
+                EntranceKind::Pop,
+                EntranceKind::BounceIn,
+                EntranceKind::FadeIn,
+                EntranceKind::RotateIn,
+            ] {
+                let label = match kind {
+                    EntranceKind::Pop => "ポップ",
+                    EntranceKind::BounceIn => "バウンドイン",
+                    EntranceKind::FadeIn => "フェードイン",
+                    _ => "回転イン",
+                };
+                if ui.button(label).clicked() {
+                    self.apply_entrance_preset(id, kind, entrance_dur);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("スライドイン:");
+            for (kind, label) in [
+                (EntranceKind::SlideFromTop, "上から"),
+                (EntranceKind::SlideFromBottom, "下から"),
+                (EntranceKind::SlideFromLeft, "左から"),
+                (EntranceKind::SlideFromRight, "右から"),
+            ] {
+                if ui.button(label).clicked() {
+                    self.apply_entrance_preset(id, kind, entrance_dur);
+                }
+            }
+        });
         ui.horizontal(|ui| {
             if ui.button("フェードイン 0.3秒").clicked() {
-                self.apply_opacity_fade(clip.id, true);
+                self.apply_opacity_fade(id, true);
             }
             if ui.button("フェードアウト 0.3秒").clicked() {
-                self.apply_opacity_fade(clip.id, false);
+                self.apply_opacity_fade(id, false);
             }
         });
-        let mut font_size = props.font_size;
-        let r = ui.add(egui::Slider::new(&mut font_size, 8.0..=300.0).text("フォントサイズ"));
-        if r.changed() {
-            let mut p = props.clone();
-            p.font_size = font_size;
-            self.live_set_text(clip.id, p);
+
+        // ----- font -----
+        ui.separator();
+        if self.font_families.is_none() {
+            self.font_families = Some(ves_media::list_font_families());
         }
-        if r.drag_stopped() || r.lost_focus() {
+        let families = self.font_families.clone().unwrap_or_default();
+        // Search box sits outside the combo popup: egui ComboBox
+        // popups close on any click (CloseOnClick), so a text field
+        // inside the popup could never be typed into.
+        ui.horizontal(|ui| {
+            ui.label("フォント:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.font_search)
+                    .hint_text("フォント名で絞り込み")
+                    .desired_width(170.0),
+            );
+            if !self.font_search.is_empty() && ui.small_button("✕").clicked() {
+                self.font_search.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            let selected = if props.font_family.is_empty() {
+                "自動（日本語）".to_string()
+            } else {
+                props.font_family.clone()
+            };
+            let query = self.font_search.to_lowercase();
+            egui::ComboBox::from_id_salt(("font_family", id.0))
+                .selected_text(selected)
+                .width(240.0)
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(props.font_family.is_empty(), "自動（日本語）")
+                        .clicked()
+                        && !props.font_family.is_empty()
+                    {
+                        let mut p = props.clone();
+                        p.font_family = String::new();
+                        self.live_set_text(id, p);
+                        self.commit_snapshot();
+                    }
+                    let mut shown = 0usize;
+                    for family in &families {
+                        if !query.is_empty() && !family.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        shown += 1;
+                        if shown > 300 {
+                            ui.label("…（絞り込んでください）");
+                            break;
+                        }
+                        if ui
+                            .selectable_label(&props.font_family == family, family)
+                            .clicked()
+                            && props.font_family != *family
+                        {
+                            let mut p = props.clone();
+                            p.font_family = family.clone();
+                            self.live_set_text(id, p);
+                            self.commit_snapshot();
+                        }
+                    }
+                    if shown == 0 {
+                        ui.label("該当するフォントがありません");
+                    }
+                });
+        });
+        // Weights for the chosen family (cached per family).
+        let weights = {
+            let stale = self
+                .font_weights_cache
+                .as_ref()
+                .map(|(family, _)| family != &props.font_family)
+                .unwrap_or(true);
+            if stale {
+                let mut found = ves_media::list_font_weights(&props.font_family);
+                if found.is_empty() {
+                    found = vec![400, 700];
+                }
+                found.sort_unstable();
+                found.dedup();
+                self.font_weights_cache = Some((props.font_family.clone(), found));
+            }
+            let mut weights = self
+                .font_weights_cache
+                .as_ref()
+                .map(|(_, w)| w.clone())
+                .unwrap_or_else(|| vec![400, 700]);
+            if !weights.contains(&props.font_weight) {
+                weights.push(props.font_weight);
+                weights.sort_unstable();
+            }
+            weights
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("ウェイト:");
+            egui::ComboBox::from_id_salt(("font_weight", id.0))
+                .selected_text(format!("{}", props.font_weight))
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for weight in &weights {
+                        if ui
+                            .selectable_label(props.font_weight == *weight, format!("{weight}"))
+                            .clicked()
+                            && props.font_weight != *weight
+                        {
+                            let mut p = props.clone();
+                            p.font_weight = *weight;
+                            self.live_set_text(id, p);
+                            self.commit_snapshot();
+                        }
+                    }
+                });
+            let mut bold = props.font_weight >= 700;
+            if ui.checkbox(&mut bold, "太字").changed() {
+                let mut p = props.clone();
+                p.font_weight = if bold { 700 } else { 400 };
+                self.live_set_text(id, p);
+                self.commit_snapshot();
+            }
+            let mut italic = props.italic;
+            if ui.checkbox(&mut italic, "斜体").changed() {
+                let mut p = props.clone();
+                p.italic = italic;
+                self.live_set_text(id, p);
+                self.commit_snapshot();
+            }
+        });
+        let resolved = self.resolved_font_label_cached(&props);
+        ui.label(
+            egui::RichText::new(format!("使用フォント: {resolved}"))
+                .size(10.0)
+                .color(TEXT_DIM),
+        );
+
+        // ----- size / spacing / alignment -----
+        self.text_slider(
+            ui,
+            id,
+            &props,
+            "フォントサイズ",
+            8.0..=300.0,
+            |p| p.font_size,
+            |p, v| p.font_size = v,
+        );
+        self.text_slider(
+            ui,
+            id,
+            &props,
+            "字間",
+            -10.0..=50.0,
+            |p| p.tracking,
+            |p, v| p.tracking = v,
+        );
+        self.text_slider(
+            ui,
+            id,
+            &props,
+            "行間",
+            0.8..=3.0,
+            |p| p.line_spacing,
+            |p, v| p.line_spacing = v,
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label("行揃え:");
+            for (align, label) in [
+                (TextAlign::Left, "左"),
+                (TextAlign::Center, "中央"),
+                (TextAlign::Right, "右"),
+            ] {
+                let on = props.align == align;
+                let btn = egui::Button::new(label).fill(if on {
+                    ACCENT
+                } else {
+                    egui::Color32::from_rgb(51, 51, 51)
+                });
+                if ui.add(btn).clicked() && !on {
+                    let mut p = props.clone();
+                    p.align = align;
+                    self.live_set_text(id, p);
+                    self.commit_snapshot();
+                }
+            }
+            let mut vertical = props.vertical;
+            if ui.checkbox(&mut vertical, "縦書き").changed() {
+                let mut p = props.clone();
+                p.vertical = vertical;
+                self.live_set_text(id, p);
+                self.commit_snapshot();
+            }
+        });
+
+        // ----- fill / gradient -----
+        ui.separator();
+        self.text_colour(
+            ui,
+            id,
+            &props,
+            if props.gradient_color.is_some() {
+                "文字色（上）:"
+            } else {
+                "文字色:"
+            },
+            |p| p.color,
+            |p, c| p.color = c,
+        );
+        let mut gradient = props.gradient_color.is_some();
+        if ui.checkbox(&mut gradient, "グラデーション").changed() {
+            let mut p = props.clone();
+            p.gradient_color = if gradient {
+                Some(p.gradient_color.unwrap_or([255, 120, 40, 255]))
+            } else {
+                None
+            };
+            self.live_set_text(id, p);
             self.commit_snapshot();
         }
-        ui.horizontal(|ui| {
-            ui.label("文字色:");
-            let mut colour = rgba_to_color(props.color);
-            let r = ui.color_edit_button_srgba(&mut colour);
-            if r.changed() {
-                let mut p = props.clone();
-                p.color = color_to_rgba(colour);
-                self.live_set_text(clip.id, p);
-            }
-        });
+        if props.gradient_color.is_some() {
+            self.text_colour(
+                ui,
+                id,
+                &props,
+                "文字色（下）:",
+                |p| p.gradient_color.unwrap_or([255, 120, 40, 255]),
+                |p, c| p.gradient_color = Some(c),
+            );
+        }
+
+        // ----- multi-layer outlines -----
+        ui.separator();
+        ui.label("縁取り（最大3層、内側から）");
+        if props.outlines.is_empty() && props.outline_enabled {
+            ui.label(
+                egui::RichText::new("旧形式の縁取りを表示中（編集すると層形式に移行します）")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+        }
+        let layers = props.effective_outlines();
+        for (i, layer) in layers.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{}層目", i + 1));
+                let mut width = layer.width;
+                let resp = ui.add(
+                    egui::Slider::new(&mut width, 0.0..=30.0)
+                        .text("幅")
+                        .custom_formatter(|v, _| format!("{v:.1}")),
+                );
+                if resp.changed() {
+                    let mut p = props.clone();
+                    let mut new_layers = layers.clone();
+                    new_layers[i].width = width;
+                    p.outlines = new_layers;
+                    p.outline_enabled = false;
+                    self.live_set_text(id, p);
+                }
+                if resp.drag_stopped() || resp.lost_focus() {
+                    self.commit_snapshot();
+                }
+                let mut colour = rgba_to_color(layer.color);
+                let r = ui.color_edit_button_srgba(&mut colour);
+                if r.changed() {
+                    let mut p = props.clone();
+                    let mut new_layers = layers.clone();
+                    new_layers[i].color = color_to_rgba(colour);
+                    p.outlines = new_layers;
+                    p.outline_enabled = false;
+                    self.live_set_text(id, p);
+                }
+                if ui.small_button("削除").clicked() {
+                    let mut p = props.clone();
+                    let mut new_layers = layers.clone();
+                    new_layers.remove(i);
+                    p.outlines = new_layers;
+                    p.outline_enabled = false;
+                    self.live_set_text(id, p);
+                    self.commit_snapshot();
+                }
+            });
+        }
+        if layers.len() < 3 && ui.button("縁取り層を追加").clicked() {
+            let mut p = props.clone();
+            let mut new_layers = layers.clone();
+            new_layers.push(OutlineLayer {
+                width: 4.0,
+                color: [0, 0, 0, 255],
+            });
+            p.outlines = new_layers;
+            p.outline_enabled = false;
+            self.live_set_text(id, p);
+            self.commit_snapshot();
+        }
+
+        // ----- shadow -----
+        ui.separator();
+        let mut shadow = props.shadow_enabled;
+        if ui.checkbox(&mut shadow, "影").changed() {
+            let mut p = props.clone();
+            p.shadow_enabled = shadow;
+            self.live_set_text(id, p);
+            self.commit_snapshot();
+        }
+        if props.shadow_enabled {
+            self.text_colour(
+                ui,
+                id,
+                &props,
+                "影の色:",
+                |p| p.shadow_color,
+                |p, c| p.shadow_color = c,
+            );
+            self.text_slider(
+                ui,
+                id,
+                &props,
+                "影オフセットX",
+                -50.0..=50.0,
+                |p| p.shadow_offset_x,
+                |p, v| p.shadow_offset_x = v,
+            );
+            self.text_slider(
+                ui,
+                id,
+                &props,
+                "影オフセットY",
+                -50.0..=50.0,
+                |p| p.shadow_offset_y,
+                |p, v| p.shadow_offset_y = v,
+            );
+            self.text_slider(
+                ui,
+                id,
+                &props,
+                "影ぼかし",
+                0.0..=50.0,
+                |p| p.shadow_blur,
+                |p, v| p.shadow_blur = v,
+            );
+        }
+
+        // ----- background -----
+        ui.separator();
         let mut bg = props.bg_enabled;
         if ui.checkbox(&mut bg, "背景").changed() {
             let mut p = props.clone();
             p.bg_enabled = bg;
-            self.live_set_text(clip.id, p);
+            self.live_set_text(id, p);
             self.commit_snapshot();
         }
         if props.bg_enabled {
-            ui.horizontal(|ui| {
-                ui.label("背景色:");
-                let mut colour = rgba_to_color(props.bg_color);
-                let r = ui.color_edit_button_srgba(&mut colour);
-                if r.changed() {
-                    let mut p = props.clone();
-                    p.bg_color = color_to_rgba(colour);
-                    self.live_set_text(clip.id, p);
-                }
-            });
+            self.text_colour(
+                ui,
+                id,
+                &props,
+                "背景色:",
+                |p| p.bg_color,
+                |p, c| p.bg_color = c,
+            );
+            self.text_slider(
+                ui,
+                id,
+                &props,
+                "背景の余白",
+                0.0..=60.0,
+                |p| p.bg_padding,
+                |p, v| p.bg_padding = v,
+            );
+            self.text_slider(
+                ui,
+                id,
+                &props,
+                "背景の角丸",
+                0.0..=60.0,
+                |p| p.bg_radius,
+                |p, v| p.bg_radius = v,
+            );
         }
-        let mut outline = props.outline_enabled;
-        if ui.checkbox(&mut outline, "縁取り").changed() {
-            let mut p = props.clone();
-            p.outline_enabled = outline;
-            self.live_set_text(clip.id, p);
-            self.commit_snapshot();
+
+        // ----- per-character animation -----
+        ui.separator();
+        ui.label("文字アニメーション");
+        ui.horizontal(|ui| {
+            ui.label("種類:");
+            egui::ComboBox::from_id_salt(("text_animation", id.0))
+                .selected_text(text_anim_label(props.animation.kind))
+                .show_ui(ui, |ui| {
+                    for kind in [
+                        TextAnimKind::None,
+                        TextAnimKind::Typewriter,
+                        TextAnimKind::CharFade,
+                        TextAnimKind::CharBounce,
+                        TextAnimKind::Wave,
+                    ] {
+                        if ui
+                            .selectable_label(props.animation.kind == kind, text_anim_label(kind))
+                            .clicked()
+                            && props.animation.kind != kind
+                        {
+                            let mut p = props.clone();
+                            p.animation.kind = kind;
+                            self.live_set_text(id, p);
+                            self.commit_snapshot();
+                        }
+                    }
+                });
+        });
+        if props.animation.kind != TextAnimKind::None {
+            let duration_label = if props.animation.kind == TextAnimKind::Wave {
+                "周期（秒）"
+            } else {
+                "1文字の長さ（秒）"
+            };
+            self.text_slider(
+                ui,
+                id,
+                &props,
+                duration_label,
+                0.05..=3.0,
+                |p| p.animation.duration,
+                |p, v| p.animation.duration = v,
+            );
+            if props.animation.kind != TextAnimKind::Wave {
+                self.text_slider(
+                    ui,
+                    id,
+                    &props,
+                    "ずらし間隔（秒）",
+                    0.0..=0.5,
+                    |p| p.animation.stagger,
+                    |p, v| p.animation.stagger = v,
+                );
+            }
         }
+
+        self.text_style_controls(ui, clip, &props);
     }
 
     fn transition_section(&mut self, ui: &mut egui::Ui) {
@@ -5993,7 +7416,16 @@ impl App {
             .default_width(300.0)
             .show(ctx, |ui| {
                 ui.heading("エフェクトコントロール");
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                // VES_PANEL_SCROLL: initial scroll offset of this
+                // panel (screenshots/debugging, like VES_PAGE).
+                let mut scroll = egui::ScrollArea::vertical().id_salt("effect_controls_scroll");
+                if let Some(off) = std::env::var("VES_PANEL_SCROLL")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                {
+                    scroll = scroll.scroll_offset(egui::vec2(0.0, off));
+                }
+                scroll.show(ui, |ui| {
                     self.sync_prop_buffers();
                     match self.selected_clip_ref() {
                         Some((track, clip)) => {
@@ -6021,6 +7453,20 @@ impl App {
                             self.prop_row(ui, &clip, KeyframeProp::Rotation, -360.0..=360.0, 0.5, false);
                             self.prop_row(ui, &clip, KeyframeProp::Opacity, 0.0..=1.0, 0.01, true);
                             self.prop_row(ui, &clip, KeyframeProp::Volume, 0.0..=2.0, 0.01, true);
+                            if !clip.is_text() {
+                                // Speed ramp (stopwatch for keyframes;
+                                // without keyframes this edits the
+                                // static speed, committed via
+                                // set_speed).
+                                self.prop_row(
+                                    ui,
+                                    &clip,
+                                    KeyframeProp::Speed,
+                                    MIN_SPEED..=MAX_SPEED,
+                                    0.01,
+                                    false,
+                                );
+                            }
                             ui.separator();
                             self.kf_strip(ui, &clip);
                             ui.separator();

@@ -553,7 +553,7 @@ fn effects_clamp_and_identity() {
         ..Effects::default()
     };
     editor.set_effects(clip, fx).unwrap();
-    let stored = clip_of(&editor, v1, clip).effects;
+    let stored = clip_of(&editor, v1, clip).effects.clone();
     assert!(approx(stored.brightness, 1.0));
     assert!(approx(stored.contrast, 0.0));
     assert!(approx(stored.blur, 50.0));

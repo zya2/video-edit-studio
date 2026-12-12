@@ -11,9 +11,11 @@ pub mod expr;
 pub mod frame;
 pub mod graph;
 pub mod preview;
+pub mod lut;
 pub mod proxy;
 pub mod queue;
 pub mod text;
+pub mod textrender;
 pub mod tools;
 pub mod whisper;
 
@@ -34,10 +36,10 @@ pub use proxy::{
     ProxyHeight, ProxyOptions,
 };
 pub use queue::{run_export_queue, run_queue, ExportJob, ExportJobOutcome, JobState, QueueEvent};
+pub use lut::{builtin_luts, generate_cube, lut_file_for};
 pub use text::{
-    char_width_factor, drawtext_filter, ensure_text_png, ensure_text_renders, estimate_text_width,
-    find_font, max_chars_per_line, resolved_font_path, text_block_size, text_cache_dir,
-    text_cache_path, text_render, text_render_with_wrap, wrap_telop_text, TextRender,
+    ensure_text_png, ensure_text_renders, list_font_families, list_font_weights, render_text_rgba,
+    resolved_font_label, text_cache_dir, text_render, TextRender, TextSequence,
     DEFAULT_WRAP_RATIO,
 };
 pub use tools::{

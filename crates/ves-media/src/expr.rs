@@ -69,20 +69,17 @@ pub fn keyframe_expr(
         let span = t1 - t0;
         let seg = if span <= 1e-9 {
             val(b)
+        } else if a.interp == Interp::Hold {
+            val(a)
         } else {
-            match a.interp {
-                Interp::Hold => val(a),
-                Interp::Linear => format!(
-                    "{}+({}-{})*(({var}-{})/{})",
-                    val(a),
-                    val(b),
-                    val(a),
-                    num(t0),
-                    num(span)
-                ),
-                Interp::Smooth => format!("{}+({}-{})*(3*u*u-2*u*u*u)", val(a), val(b), val(a))
-                    .replace("u", &format!("(({var}-{})/{})", num(t0), num(span))),
-            }
+            let u = format!("(({var}-{})/{})", num(t0), num(span));
+            format!(
+                "{}+({}-{})*({})",
+                val(a),
+                val(b),
+                val(a),
+                easing_expr(a.interp, &u)
+            )
         };
         expr = format!("if(lt({var},{}),{seg},{expr})", num(t1));
     }
@@ -94,6 +91,35 @@ pub fn keyframe_expr(
         expr
     )
     .replace(" )", ")")
+}
+
+/// The eased-progress expression for `interp` over segment-local
+/// progress expression `u` (0..1). Mirrors [`Interp::apply`] in
+/// ves-core formula-for-formula; the unit tests evaluate these
+/// strings numerically against the Rust implementation.
+pub fn easing_expr(interp: Interp, u: &str) -> String {
+    match interp {
+        Interp::Linear => u.to_string(),
+        Interp::Hold => "0".to_string(),
+        Interp::Smooth => format!("(3*{u}*{u}-2*{u}*{u}*{u})"),
+        Interp::EaseIn => format!("({u}*{u}*{u})"),
+        Interp::EaseOut => format!("(1-(1-{u})*(1-{u})*(1-{u}))"),
+        Interp::EaseInOut => format!(
+            "if(lt({u},0.5),4*{u}*{u}*{u},1-pow(-2*{u}+2,3)/2)"
+        ),
+        // easeOutBack, c1 = 1.70158, c3 = c1 + 1.
+        Interp::Back => format!(
+            "(1+2.70158*pow({u}-1,3)+1.70158*pow({u}-1,2))"
+        ),
+        // easeOutBounce, n1 = 7.5625, d1 = 2.75.
+        Interp::Bounce => format!(
+            "if(lt({u},0.363636),7.5625*{u}*{u},             if(lt({u},0.727273),7.5625*({u}-0.545455)*({u}-0.545455)+0.75,             if(lt({u},0.909091),7.5625*({u}-0.818182)*({u}-0.818182)+0.9375,             7.5625*({u}-0.954545)*({u}-0.954545)+0.984375)))"
+        ),
+        // easeOutElastic; guards keep the endpoints exact.
+        Interp::Elastic => format!(
+            "if(eq({u},0),0,if(eq({u},1),1,pow(2,-10*{u})*sin(({u}*10-0.75)*2*PI/3)+1))"
+        ),
+    }
 }
 
 /// A 0→1 linear ramp expression over `[start, end]` in filter time,
@@ -255,6 +281,167 @@ mod tests {
         assert!((p - 3.0).abs() < 1e-9);
         let p: f64 = atempo_chain(0.3).iter().product();
         assert!((p - 0.3).abs() < 1e-9);
+    }
+
+    /// Minimal ffmpeg-expression evaluator for parity tests:
+    /// numbers, `t`, `PI`, + - * / unary -, parentheses, and the
+    /// functions if/lt/eq/clip/pow/sin used by the generator.
+    fn eval_expr(src: &str, t: f64) -> f64 {
+        struct P<'a> {
+            chars: Vec<char>,
+            pos: usize,
+            t: f64,
+            _src: &'a str,
+        }
+        impl P<'_> {
+            fn peek(&mut self) -> Option<char> {
+                while self.chars.get(self.pos) == Some(&' ') {
+                    self.pos += 1;
+                }
+                self.chars.get(self.pos).copied()
+            }
+            fn bump(&mut self) -> Option<char> {
+                let c = self.peek();
+                if c.is_some() {
+                    self.pos += 1;
+                }
+                c
+            }
+            fn expr(&mut self) -> f64 {
+                let mut v = self.term();
+                loop {
+                    match self.peek() {
+                        Some('+') => {
+                            self.bump();
+                            v += self.term();
+                        }
+                        Some('-') => {
+                            self.bump();
+                            v -= self.term();
+                        }
+                        _ => return v,
+                    }
+                }
+            }
+            fn term(&mut self) -> f64 {
+                let mut v = self.factor();
+                loop {
+                    match self.peek() {
+                        Some('*') => {
+                            self.bump();
+                            v *= self.factor();
+                        }
+                        Some('/') => {
+                            self.bump();
+                            v /= self.factor();
+                        }
+                        _ => return v,
+                    }
+                }
+            }
+            fn factor(&mut self) -> f64 {
+                match self.peek() {
+                    Some('-') => {
+                        self.bump();
+                        -self.factor()
+                    }
+                    Some('(') => {
+                        self.bump();
+                        let v = self.expr();
+                        assert_eq!(self.bump(), Some(')'));
+                        v
+                    }
+                    Some(c) if c.is_ascii_digit() || c == '.' => {
+                        let start = self.pos;
+                        while matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '.') {
+                            self.bump();
+                        }
+                        self.chars[start..self.pos]
+                            .iter()
+                            .collect::<String>()
+                            .parse()
+                            .unwrap()
+                    }
+                    Some(c) if c.is_ascii_alphabetic() => {
+                        let start = self.pos;
+                        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric()) {
+                            self.bump();
+                        }
+                        let name: String = self.chars[start..self.pos].iter().collect();
+                        match name.as_str() {
+                            "t" | "T" => self.t,
+                            "PI" => std::f64::consts::PI,
+                            _ => {
+                                assert_eq!(self.bump(), Some('('), "fn {name}");
+                                let mut args = vec![self.expr()];
+                                while self.peek() == Some(',') {
+                                    self.bump();
+                                    args.push(self.expr());
+                                }
+                                assert_eq!(self.bump(), Some(')'));
+                                match name.as_str() {
+                                    "if" => {
+                                        if args[0] != 0.0 {
+                                            args[1]
+                                        } else {
+                                            args[2]
+                                        }
+                                    }
+                                    "lt" => (args[0] < args[1]) as i32 as f64,
+                                    "eq" => (args[0] == args[1]) as i32 as f64,
+                                    "clip" => args[0].clamp(args[1], args[2]),
+                                    "pow" => args[0].powf(args[1]),
+                                    "sin" => args[0].sin(),
+                                    other => panic!("unknown fn {other}"),
+                                }
+                            }
+                        }
+                    }
+                    other => panic!("unexpected {other:?} at {}", self.pos),
+                }
+            }
+        }
+        let mut p = P {
+            chars: src.chars().collect(),
+            pos: 0,
+            t,
+            _src: src,
+        };
+        let v = p.expr();
+        assert_eq!(p.pos, p.chars.len(), "trailing input in {src}");
+        v
+    }
+
+    #[test]
+    fn easing_expr_matches_rust_apply() {
+        for interp in Interp::ALL {
+            if interp == Interp::Hold {
+                continue;
+            }
+            let e = easing_expr(interp, "t");
+            for u in [0.0, 0.25, 0.5, 0.75, 0.9, 1.0] {
+                let from_expr = eval_expr(&e, u);
+                let from_rust = interp.apply(u);
+                assert!(
+                    (from_expr - from_rust).abs() < 1e-4,
+                    "{interp:?} u={u}: expr {from_expr} vs rust {from_rust} ({e})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyframe_expr_numeric_parity() {
+        // Back overshoot through the full keyframe expression:
+        // 0 -> 100 over [2,4] with Back must exceed 100 mid-segment.
+        let kfs = [kf(0.0, 0.0, Interp::Back), kf(2.0, 100.0, Interp::Linear)];
+        let e = keyframe_expr(&kfs, 0.0, 2.0, 0.0, "t", 1.0);
+        let mid = eval_expr(&e, 3.5); // u = 0.75
+        let expect = 100.0 * Interp::Back.apply(0.75);
+        assert!((mid - expect).abs() < 1e-3, "{mid} vs {expect}");
+        assert!(mid > 100.0, "back overshoots: {mid}");
+        assert!((eval_expr(&e, 1.0) - 0.0).abs() < 1e-9);
+        assert!((eval_expr(&e, 9.0) - 100.0).abs() < 1e-9);
     }
 
     #[test]

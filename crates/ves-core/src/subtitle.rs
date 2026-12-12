@@ -145,7 +145,12 @@ pub fn default_subtitle_style(project: &Project) -> (TextProps, Transform) {
         color: [255, 255, 255, 255],
         bg_enabled: true,
         bg_color: [0, 0, 0, 160],
-        outline_enabled: true,
+        bg_radius: 6.0,
+        outlines: vec![crate::model::OutlineLayer {
+            width: 3.0,
+            color: [0, 0, 0, 255],
+        }],
+        ..TextProps::default()
     };
     let transform = Transform {
         y: h * 0.40,

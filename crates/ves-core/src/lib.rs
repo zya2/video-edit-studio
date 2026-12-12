@@ -16,10 +16,11 @@ pub mod subtitle;
 pub use editor::{EditError, Editor, NewClip};
 pub use eval::{evaluate, top_video_clip_at, visible_video_clips_at, ClipEval, TrackEval};
 pub use model::{
-    eval_keyframes, split_keyframes, text_presets, Clip, ClipId, ClipKind, Crop, Effects, Interp,
-    Keyframe, KeyframeProp, Keyframes, Marker, Media, MediaId, MediaKind, Project, TextProps,
-    Track, TrackId, TrackKind, Transform, Transition, TransitionId, TransitionKind, EPS,
-    FPS_PRESETS, MAX_SPEED, MAX_TRACK_VOLUME, MIN_SPEED, RESOLUTION_PRESETS,
+    eval_keyframes, split_keyframes, text_presets, ChromaKey, Clip, ClipId, ClipKind, Crop,
+    Effects, Interp, Keyframe, KeyframeProp, Keyframes, Marker, Media, MediaId, MediaKind,
+    OutlineLayer, Project, TextAlign, TextAnimKind, TextAnimation, TextProps, Track, TrackId,
+    TrackKind, Transform, Transition, TransitionId, TransitionKind, EPS, FPS_PRESETS, MAX_SPEED,
+    MAX_TRACK_VOLUME, MIN_SPEED, RESOLUTION_PRESETS,
 };
 pub use subtitle::{
     default_subtitle_style, normalize_segments, parse_srt, segments_to_srt, split_long_segments,

@@ -181,12 +181,12 @@ fn telop_renders_and_caches() {
     let plan = build_export_plan(&editor.project).unwrap();
     let render = &plan.text_renders[0];
     let _ = std::fs::remove_file(&render.path);
-    let path = ensure_text_png(&tools, render).unwrap();
+    let path = ensure_text_png(render).unwrap();
     let size1 = std::fs::metadata(&path).unwrap().len();
     let mtime1 = std::fs::metadata(&path).unwrap().modified().unwrap();
     assert!(size1 > 0, "telop PNG should be non-empty");
     std::thread::sleep(Duration::from_millis(50));
-    ensure_text_png(&tools, render).unwrap();
+    ensure_text_png(render).unwrap();
     let mtime2 = std::fs::metadata(&path).unwrap().modified().unwrap();
     assert_eq!(mtime1, mtime2, "cache hit must not re-render");
     eprintln!("telop PNG: {} bytes at {}", size1, path.display());

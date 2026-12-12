@@ -147,6 +147,16 @@ enum Command {
         audio_fade_in: f64,
         audio_fade_out: f64,
     },
+    SetReverse {
+        track: TrackId,
+        clip_id: ClipId,
+        reverse: bool,
+    },
+    SetFreeze {
+        track: TrackId,
+        clip_id: ClipId,
+        freeze_at: Option<f64>,
+    },
     SetTextProps {
         track: TrackId,
         clip_id: ClipId,
@@ -291,9 +301,14 @@ fn validate_placement(
                     "速度は{MIN_SPEED}〜{MAX_SPEED}倍です"
                 )));
             }
-            // Source range check is speed-aware: the clip covers
-            // `duration * speed` source seconds.
-            if !media.range_fits(candidate.source_in, candidate.source_duration()) {
+            // Source range check is speed-aware: the clip covers the
+            // integral of its speed curve in source seconds. Freeze
+            // clips only need the frozen instant inside the media.
+            if let Some(freeze) = candidate.freeze_at {
+                if freeze < -EPS || freeze > media.duration + EPS {
+                    return Err(EditError::InvalidRange("素材の範囲を超えています".into()));
+                }
+            } else if !media.range_fits(candidate.source_in, candidate.source_duration()) {
                 return Err(EditError::InvalidRange("素材の範囲を超えています".into()));
             }
         }
@@ -461,6 +476,7 @@ impl Command {
                     candidate.timeline_start = timeline_start;
                     candidate.source_in = source_in;
                     candidate.duration = duration;
+                    candidate.keyframes = keyframes.clone();
                     validate_placement(project, track, &candidate, Some(clip_id))?;
                     (
                         clip.timeline_start,
@@ -562,7 +578,7 @@ impl Command {
                 let clip = t
                     .clip_mut(clip_id)
                     .ok_or(EditError::ClipNotFound(clip_id))?;
-                let old = clip.effects;
+                let old = clip.effects.clone();
                 clip.effects = effects.clamped();
                 Ok(Command::SetEffects {
                     track,
@@ -585,6 +601,7 @@ impl Command {
                     let mut candidate = clip.clone();
                     candidate.speed = speed;
                     candidate.duration = duration;
+                    candidate.keyframes = keyframes.clone();
                     validate_placement(project, track, &candidate, Some(clip_id))?;
                     (
                         clip.speed,
@@ -634,6 +651,56 @@ impl Command {
                     audio_fade_out: old.1,
                 })
             }
+            Command::SetReverse {
+                track,
+                clip_id,
+                reverse,
+            } => {
+                check_track_writable(project, track)?;
+                let t = project.track_mut(track).unwrap();
+                let clip = t
+                    .clip_mut(clip_id)
+                    .ok_or(EditError::ClipNotFound(clip_id))?;
+                if clip.is_text() {
+                    return Err(EditError::InvalidRange(
+                        "テキストクリップは逆再生できません".into(),
+                    ));
+                }
+                let old = clip.reverse;
+                clip.reverse = reverse;
+                Ok(Command::SetReverse {
+                    track,
+                    clip_id,
+                    reverse: old,
+                })
+            }
+            Command::SetFreeze {
+                track,
+                clip_id,
+                freeze_at,
+            } => {
+                let old = {
+                    let t = check_track_writable(project, track)?;
+                    let clip = t.clip(clip_id).ok_or(EditError::ClipNotFound(clip_id))?;
+                    if clip.is_text() {
+                        return Err(EditError::InvalidRange(
+                            "テキストクリップはフリーズできません".into(),
+                        ));
+                    }
+                    let mut candidate = clip.clone();
+                    candidate.freeze_at = freeze_at;
+                    validate_placement(project, track, &candidate, Some(clip_id))?;
+                    clip.freeze_at
+                };
+                let t = project.track_mut(track).unwrap();
+                let clip = t.clip_mut(clip_id).unwrap();
+                clip.freeze_at = freeze_at;
+                Ok(Command::SetFreeze {
+                    track,
+                    clip_id,
+                    freeze_at: old,
+                })
+            }
             Command::SetTextProps {
                 track,
                 clip_id,
@@ -673,19 +740,34 @@ impl Command {
                     clip.clone()
                 };
                 let split_rel = at - original.timeline_start;
-                let (left_kfs, right_kfs) =
-                    original
-                        .keyframes
-                        .split_at(split_rel, &original.transform, original.volume);
+                let (left_kfs, right_kfs) = original.keyframes.split_at(
+                    split_rel,
+                    &original.transform,
+                    original.volume,
+                    original.speed,
+                );
                 let mut right = original.clone();
                 right.id = new_clip_id;
                 right.timeline_start = at;
                 // Speed-aware source mapping; text clips keep
-                // `source_in = 0`.
-                right.source_in = if original.is_text() {
-                    0.0
+                // `source_in = 0`. A reversed clip plays its span
+                // backwards, so the left half owns the *end* of the
+                // source span and the right half keeps the original
+                // in-point (both halves stay reversed). Freeze clips
+                // keep their frozen instant on both sides.
+                let left_source_in = if original.is_text() || original.freeze_at.is_some() {
+                    original.source_in
+                } else if original.reverse {
+                    original.source_out() - original.source_offset_at_rel(split_rel)
                 } else {
-                    original.source_time_at(at)
+                    original.source_in
+                };
+                right.source_in = if original.is_text() || original.freeze_at.is_some() {
+                    original.source_in
+                } else if original.reverse {
+                    original.source_in
+                } else {
+                    original.source_in + original.source_offset_at_rel(split_rel)
                 };
                 right.duration = original.timeline_end() - at;
                 right.keyframes = right_kfs;
@@ -695,6 +777,7 @@ impl Command {
                 right.audio_fade_out = clamp_fades(right.duration, 0.0, original.audio_fade_out).1;
                 let t = project.track_mut(track).unwrap();
                 let left = t.clip_mut(clip_id).unwrap();
+                left.source_in = left_source_in;
                 left.duration = split_rel;
                 left.keyframes = left_kfs;
                 // The left half now ends at the cut: no fade-out. It
@@ -1340,15 +1423,22 @@ impl Editor {
             .clip(clip_id)
             .ok_or(EditError::ClipNotFound(clip_id))?;
         let delta = new_start - clip.timeline_start;
-        let source_in = if clip.is_text() {
-            0.0
+        // Source in-point follows the speed curve integral. Freeze
+        // and text clips keep their in-point; a reversed clip's
+        // in-point is the *low* end of its span, so trimming the
+        // head (which plays from the high end) leaves it unchanged
+        // and the span shrinks from the top via the duration.
+        let source_in = if clip.is_text() || clip.freeze_at.is_some() || clip.reverse {
+            clip.source_in
+        } else if delta >= 0.0 {
+            clip.source_in + clip.source_offset_at_rel(delta)
         } else {
-            clip.source_in + delta * clip.speed
+            clip.source_in + clip.source_offset_extrapolated(delta)
         };
         let duration = clip.duration - delta;
-        let keyframes = clip
-            .keyframes
-            .head_trimmed(delta, &clip.transform, clip.volume);
+        let keyframes =
+            clip.keyframes
+                .head_trimmed(delta, &clip.transform, clip.volume, clip.speed);
         let fade_in = if delta > 0.0 {
             (clip.audio_fade_in - delta).max(0.0)
         } else {
@@ -1382,11 +1472,19 @@ impl Editor {
             .ok_or(EditError::TrackNotFound(track))?
             .clip(clip_id)
             .ok_or(EditError::ClipNotFound(clip_id))?;
-        let (start, source_in) = (clip.timeline_start, clip.source_in);
+        let start = clip.timeline_start;
         let duration = new_end - start;
+        // A reversed clip's tail shows the low end of its source
+        // span, so trimming the tail raises the in-point; extending
+        // it lowers the in-point (validation catches overruns).
+        let source_in = if clip.reverse && clip.freeze_at.is_none() && !clip.is_text() {
+            clip.source_out() - clip.source_offset_extrapolated(duration)
+        } else {
+            clip.source_in
+        };
         let keyframes = if duration < clip.duration - EPS {
             clip.keyframes
-                .tail_trimmed(duration, &clip.transform, clip.volume)
+                .tail_trimmed(duration, &clip.transform, clip.volume, clip.speed)
         } else {
             clip.keyframes.clone()
         };
@@ -1558,6 +1656,7 @@ impl Editor {
         let v = match prop {
             KeyframeProp::Opacity => v.clamp(0.0, 1.0),
             KeyframeProp::Volume | KeyframeProp::Scale => v.max(0.0),
+            KeyframeProp::Speed => v.clamp(MIN_SPEED, MAX_SPEED),
             _ => v,
         };
         let mut keyframes = clip.keyframes.clone();
@@ -1666,8 +1765,15 @@ impl Editor {
                 "速度は{MIN_SPEED}〜{MAX_SPEED}倍です"
             )));
         }
-        let duration = clip.duration * clip.speed / speed;
-        let keyframes = clip.keyframes.scaled_times(duration / clip.duration);
+        // With a speed ramp, scaling the static speed scales the
+        // whole curve: keyframe values multiply by the ratio and
+        // their times divide by it, preserving the source span.
+        let ratio = speed / clip.speed;
+        let duration = clip.duration / ratio;
+        let mut keyframes = clip.keyframes.scaled_times(duration / clip.duration);
+        for k in keyframes.speed.iter_mut() {
+            k.v = (k.v * ratio).clamp(MIN_SPEED, MAX_SPEED);
+        }
         let (fi, fo) = clamp_fades(duration, clip.audio_fade_in, clip.audio_fade_out);
         self.execute(Command::SetSpeed {
             track,
@@ -1706,6 +1812,36 @@ impl Editor {
     /// Adds a transition centred on `cut_time` on `track`. Two clips
     /// must be adjacent at the cut; an existing transition at the
     /// same cut is replaced (its id is kept and returned).
+    /// Toggles reverse playback for a media clip.
+    pub fn set_reverse(&mut self, clip_id: ClipId, reverse: bool) -> Result<(), EditError> {
+        let (track, _) = self.locate(clip_id)?;
+        self.execute(Command::SetReverse {
+            track,
+            clip_id,
+            reverse,
+        })
+    }
+
+    /// Freezes a media clip at a source instant (`None` unfreezes).
+    /// The clip duration then trims freely and audio is silent.
+    pub fn set_freeze(
+        &mut self,
+        clip_id: ClipId,
+        freeze_at: Option<f64>,
+    ) -> Result<(), EditError> {
+        if let Some(f) = freeze_at {
+            if !f.is_finite() || f < 0.0 {
+                return Err(EditError::InvalidRange("フリーズ位置が不正です".into()));
+            }
+        }
+        let (track, _) = self.locate(clip_id)?;
+        self.execute(Command::SetFreeze {
+            track,
+            clip_id,
+            freeze_at,
+        })
+    }
+
     pub fn add_transition(
         &mut self,
         track: TrackId,

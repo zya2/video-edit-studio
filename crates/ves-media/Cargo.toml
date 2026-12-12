@@ -20,3 +20,10 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # whisper-bin-x64.zip extraction; deflate only, pure-Rust backend.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# In-process telop renderer (Phase 5): fontdb enumerates system
+# fonts (ttc-aware, family/weight matching), ab_glyph rasterises
+# glyph outlines, image encodes PNG. All pure Rust — no native
+# build steps on the windows-latest CI runner.
+fontdb = "0.23"
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
