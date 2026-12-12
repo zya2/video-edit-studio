@@ -163,9 +163,17 @@ pub struct VideoChainParams<'a> {
     /// seeks may land inside the deficit zone).
     pub pre_pad: f64,
     pub post_pad: f64,
-    /// Source picture size (media size, or project size for text).
+    /// Source picture size (media size, or the telop block size for
+    /// text).
     pub src_w: u32,
     pub src_h: u32,
+    /// Telop blocks are already laid out at project resolution with
+    /// the text centred in the PNG, so they must not be fit-scaled
+    /// to the canvas like media: their natural size (× `px_factor`
+    /// for preview, × transform scale) is used and the block is
+    /// placed by its centre, keeping the text centre on the clip
+    /// position whatever the PNG dimensions are.
+    pub natural_size: bool,
 }
 
 fn even(v: f64) -> u32 {
@@ -175,7 +183,11 @@ fn even(v: f64) -> u32 {
 /// True when the clip can use the legacy fit+pad chain with a plain
 /// `overlay=0:0` (identity placement, no wipe). Effects, opacity
 /// keyframes and dissolve/fade transitions still work on this path.
-fn identity_placement(clip: &Clip, window: &ClipWindow) -> bool {
+/// Telop blocks never take this path: they are centre-anchored.
+fn identity_placement(clip: &Clip, window: &ClipWindow, natural_size: bool) -> bool {
+    if natural_size {
+        return false;
+    }
     let t = &clip.transform;
     let k = &clip.keyframes;
     t.x == 0.0
@@ -245,7 +257,13 @@ pub fn video_filters(
     // Crop (project px → source px via the project fit scale), flips.
     let (mut sw, mut sh) = (p.src_w.max(2), p.src_h.max(2));
     if fx.crop.left > 0.0 || fx.crop.top > 0.0 || fx.crop.right > 0.0 || fx.crop.bottom > 0.0 {
-        let fit = (p.project.width as f64 / sw as f64).min(p.project.height as f64 / sh as f64);
+        // Project px → source px. Telop blocks are at project
+        // resolution already, so their factor is the preview scale.
+        let fit = if p.natural_size {
+            p.px_factor
+        } else {
+            (p.project.width as f64 / sw as f64).min(p.project.height as f64 / sh as f64)
+        };
         let l = ((fx.crop.left / fit).round() as i64).clamp(0, sw as i64 - 2);
         let t = ((fx.crop.top / fit).round() as i64).clamp(0, sh as i64 - 2);
         let r = ((fx.crop.right / fit).round() as i64).clamp(0, sw as i64 - 2 - l);
@@ -263,14 +281,20 @@ pub fn video_filters(
 
     // Scale: fit × transform scale. The identity path keeps the legacy
     // fit+pad chain (bit-identical output for untransformed clips).
-    let identity = identity_placement(clip, window);
+    let identity = identity_placement(clip, window, p.natural_size);
     if identity {
         chain.push(format!(
             "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2",
             p.canvas_w, p.canvas_h, p.canvas_w, p.canvas_h
         ));
     } else {
-        let fit = (p.canvas_w as f64 / sw as f64).min(p.canvas_h as f64 / sh as f64);
+        // Telop blocks: natural size at canvas scale (no fit), so a
+        // font-size change changes the PNG, not the placement math.
+        let fit = if p.natural_size {
+            p.px_factor
+        } else {
+            (p.canvas_w as f64 / sw as f64).min(p.canvas_h as f64 / sh as f64)
+        };
         let base_w = even(sw as f64 * fit);
         let base_h = even(sh as f64 * fit);
         if clip.keyframes.scale.is_empty() {

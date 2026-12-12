@@ -546,7 +546,10 @@ fn effects_clamp_and_identity() {
         contrast: -1.0,
         blur: 100.0,
         flip_h: true,
-        crop: Crop { left: -4.0, ..Crop::default() },
+        crop: Crop {
+            left: -4.0,
+            ..Crop::default()
+        },
         ..Effects::default()
     };
     editor.set_effects(clip, fx).unwrap();
@@ -645,7 +648,10 @@ fn eval_includes_transform_speed_effects_and_fades() {
     editor
         .set_keyframe(clip, KeyframeProp::Opacity, 10.0, 1.0, Interp::Linear)
         .unwrap();
-    let fx = Effects { saturation: 1.5, ..Effects::default() };
+    let fx = Effects {
+        saturation: 1.5,
+        ..Effects::default()
+    };
     editor.set_effects(clip, fx).unwrap();
     editor.set_audio_fades(clip, 2.0, 0.0).unwrap();
 

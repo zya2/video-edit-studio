@@ -3,15 +3,7 @@ use ves_core::*;
 
 fn editor_with_video() -> (Editor, TrackId, MediaId) {
     let mut editor = Editor::new(Project::new("test", 1920, 1080, 30.0));
-    let media = editor.add_media(
-        "clip.mp4",
-        MediaKind::Video,
-        60.0,
-        1920,
-        1080,
-        30.0,
-        true,
-    );
+    let media = editor.add_media("clip.mp4", MediaKind::Video, 60.0, 1920, 1080, 30.0, true);
     let v1 = editor.project.tracks[0].id;
     (editor, v1, media)
 }
@@ -348,9 +340,21 @@ fn save_load_and_autosave_recovery() {
 #[test]
 fn autosave_decision_logic() {
     use std::time::Duration;
-    assert!(should_autosave(true, Duration::from_secs(31), AUTOSAVE_INTERVAL));
-    assert!(!should_autosave(true, Duration::from_secs(10), AUTOSAVE_INTERVAL));
-    assert!(!should_autosave(false, Duration::from_secs(60), AUTOSAVE_INTERVAL));
+    assert!(should_autosave(
+        true,
+        Duration::from_secs(31),
+        AUTOSAVE_INTERVAL
+    ));
+    assert!(!should_autosave(
+        true,
+        Duration::from_secs(10),
+        AUTOSAVE_INTERVAL
+    ));
+    assert!(!should_autosave(
+        false,
+        Duration::from_secs(60),
+        AUTOSAVE_INTERVAL
+    ));
 }
 
 #[test]

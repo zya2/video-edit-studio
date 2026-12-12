@@ -1,4 +1,4 @@
-//! video-edit-studio GUI (v0.3: DaVinci-style pages + Phase 2 editing).
+//! video-edit-studio GUI (DaVinci-style pages + Phase 2/3 editing).
 //!
 //! Layout: menu bar on top, one of five pages (メディア / エディット /
 //! カラー / オーディオ / デリバー) in the middle, a shared timeline on
@@ -149,7 +149,9 @@ fn fit_size(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if w == 0 || h == 0 {
         return (max_w, max_h);
     }
-    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
+    let scale = (max_w as f64 / w as f64)
+        .min(max_h as f64 / h as f64)
+        .min(1.0);
     let even = |v: f64| ((v as u32) & !1).max(2);
     (even(w as f64 * scale), even(h as f64 * scale))
 }
@@ -234,17 +236,17 @@ fn clip_display_rect(
             }
             let (mut sw, mut sh) = (media.width as f64, media.height as f64);
             let fx = clip.effects;
-            if fx.crop.left > 0.0 || fx.crop.top > 0.0 || fx.crop.right > 0.0 || fx.crop.bottom > 0.0
+            if fx.crop.left > 0.0
+                || fx.crop.top > 0.0
+                || fx.crop.right > 0.0
+                || fx.crop.bottom > 0.0
             {
                 let fit0 = (w / sw).min(h / sh);
                 sw = (sw - (fx.crop.left + fx.crop.right) / fit0).max(2.0);
                 sh = (sh - (fx.crop.top + fx.crop.bottom) / fit0).max(2.0);
             }
             let fit = (w / sw).min(h / sh);
-            egui::vec2(
-                (sw * fit * tr.scale) as f32,
-                (sh * fit * tr.scale) as f32,
-            )
+            egui::vec2((sw * fit * tr.scale) as f32, (sh * fit * tr.scale) as f32)
         }
         ClipKind::Text(props) => {
             let mut max_w = 0.0f64;
@@ -453,15 +455,169 @@ struct EditSnapshot {
     last_change: Instant,
 }
 
-enum ExportMessage {
-    Progress(f64),
-    Done(Result<ves_media::ExportReport, String>),
+/// How long telop/slider edits must settle before the preview engine
+/// restarts (Phase 3 telop stabilisation: typing must not restart the
+/// preview on every keystroke).
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Persistent app settings (`settings.json` in the app data folder):
+/// things that belong to the user, not to one project.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AppSettings {
+    /// Generate proxies automatically when media is imported.
+    #[serde(default)]
+    auto_proxy: bool,
+    /// Proxy height in pixels (540 or 720).
+    #[serde(default = "default_proxy_height")]
+    proxy_height: u32,
+    /// Recently opened/saved project paths, newest first.
+    #[serde(default)]
+    recent_projects: Vec<String>,
+    /// Drop preview resolution automatically when frame supply lags.
+    #[serde(default = "default_true_setting")]
+    adaptive_preview: bool,
 }
 
-struct ExportRunning {
-    receiver: Receiver<ExportMessage>,
-    progress: f64,
+fn default_proxy_height() -> u32 {
+    720
+}
+fn default_true_setting() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        AppSettings {
+            auto_proxy: false,
+            proxy_height: default_proxy_height(),
+            recent_projects: Vec::new(),
+            adaptive_preview: true,
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    ves_media::default_app_data_dir().join("settings.json")
+}
+
+fn load_settings() -> AppSettings {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Proxy generation state for one media item (UI side).
+#[derive(Clone, PartialEq)]
+enum ProxyState {
+    Queued,
+    Running(f64),
+    Failed(String),
+    Cancelled,
+}
+
+struct ProxyEntry {
+    media_id: MediaId,
+    state: ProxyState,
+    overwrite: bool,
+}
+
+enum ProxyMsg {
+    Progress(MediaId, f64),
+    Done(MediaId, Result<PathBuf, String>),
+}
+
+struct ProxyRunning {
+    media_id: MediaId,
     cancel: Arc<AtomicBool>,
+}
+
+/// One row of the deliver-page export queue.
+struct QueueJobUi {
+    id: u64,
+    label: String,
+    out_path: PathBuf,
+    state: ves_media::JobState,
+    progress: f64,
+    encoder: Option<String>,
+    loudness: Option<ves_media::LoudnessReport>,
+    loudness_error: Option<String>,
+    /// Project snapshot taken when the job was queued (preset
+    /// resolution applied to the snapshot only), so 1080p and
+    /// vertical jobs can sit in the queue together.
+    project: Project,
+    options: ves_media::ExportOptions,
+}
+
+enum QueueMsg {
+    Event(ves_media::QueueEvent),
+    Report(usize, String),
+    Loudness(usize, Result<ves_media::LoudnessReport, String>),
+    AllDone,
+}
+
+struct QueueRunning {
+    receiver: Receiver<QueueMsg>,
+    /// Cancels the currently running job.
+    cancel: Arc<AtomicBool>,
+    /// When set, remaining jobs are cancelled too (otherwise a
+    /// cancelled job is skipped and the queue continues).
+    stop_all: Arc<AtomicBool>,
+    /// Queue job ids in the order the worker runs them; event
+    /// indices refer to positions in this list.
+    job_ids: Vec<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubLang {
+    Ja,
+    Auto,
+}
+
+impl SubLang {
+    fn code(&self) -> &'static str {
+        match self {
+            SubLang::Ja => "ja",
+            SubLang::Auto => "auto",
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            SubLang::Ja => "日本語",
+            SubLang::Auto => "自動判定",
+        }
+    }
+}
+
+enum SubtitleMsg {
+    Phase(String),
+    Download(u64, Option<u64>),
+    Fraction(Option<f64>),
+    Done(Result<Vec<ves_core::SubtitleSegment>, String>),
+}
+
+struct SubtitleRunning {
+    receiver: Receiver<SubtitleMsg>,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    phase: String,
+    fraction: Option<f64>,
+    download: Option<(u64, Option<u64>)>,
+    template: TextProps,
+    transform: Transform,
+    track_name: String,
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1e9)
+    } else if bytes >= 1_000_000 {
+        format!("{:.0} MB", bytes as f64 / 1e6)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1e3)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 enum LoaderMsg {
@@ -473,8 +629,10 @@ enum LoaderMsg {
 /// Single-shot frame cache for paused/scrub/source display (0.1s buckets).
 #[derive(Default)]
 struct PreviewCache {
-    textures: HashMap<(MediaId, i64), egui::TextureHandle>,
-    order: Vec<(MediaId, i64)>,
+    /// Key includes whether the proxy file was used, so toggling
+    /// proxies never shows a stale original/proxy frame.
+    textures: HashMap<(MediaId, i64, bool), egui::TextureHandle>,
+    order: Vec<(MediaId, i64, bool)>,
 }
 
 impl PreviewCache {
@@ -482,29 +640,27 @@ impl PreviewCache {
         &mut self,
         ctx: &egui::Context,
         tools: &FfmpegTools,
+        project: &Project,
         media: &ves_core::Media,
         source_time: f64,
     ) -> Option<egui::TextureHandle> {
         let bucket = (source_time * 10.0).floor() as i64;
-        let key = (media.id, bucket);
+        // Source monitor / scrub single frames use the proxy when
+        // available, exactly like the streaming preview.
+        let path = ves_media::resolve_media_path(project, media, ves_media::MediaUse::Preview);
+        let using_proxy = path != Path::new(&media.path);
+        let key = (media.id, bucket, using_proxy);
         if let Some(tex) = self.textures.get(&key) {
             return Some(tex.clone());
         }
         let (w, h) = fit_size(media.width, media.height, 854, 480);
-        let frame = ves_media::extract_frame(
-            tools,
-            Path::new(&media.path),
-            bucket as f64 / 10.0,
-            w,
-            h,
-        )
-        .ok()?;
+        let frame = ves_media::extract_frame(tools, &path, bucket as f64 / 10.0, w, h).ok()?;
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [frame.width as usize, frame.height as usize],
             &frame.rgba,
         );
         let tex = ctx.load_texture(
-            format!("preview-{}-{bucket}", media.id.0),
+            format!("preview-{}-{bucket}-{using_proxy}", media.id.0),
             image,
             egui::TextureOptions::LINEAR,
         );
@@ -548,7 +704,34 @@ struct App {
     header_resize: Option<(TrackId, f32, f32)>,
     status: String,
     preview: PreviewCache,
-    export: Option<ExportRunning>,
+    settings: AppSettings,
+    /// Preview restarts are deferred until this instant (telop /
+    /// slider debounce); the previous frame stays on screen.
+    preview_debounce_until: Option<Instant>,
+    /// Last telop rendering error, shown in the status bar and the
+    /// telop section until a render succeeds again.
+    telop_error: Option<String>,
+    font_path_label: String,
+    proxy_entries: Vec<ProxyEntry>,
+    proxy_running: Option<ProxyRunning>,
+    proxy_tx: Sender<ProxyMsg>,
+    proxy_rx: Receiver<ProxyMsg>,
+    show_subtitle_panel: bool,
+    sub_language: SubLang,
+    sub_model: ves_media::WhisperModel,
+    sub_style: usize,
+    sub_job: Option<SubtitleRunning>,
+    sub_last_result: Option<String>,
+    export_queue: Vec<QueueJobUi>,
+    queue_running: Option<QueueRunning>,
+    next_queue_id: u64,
+    deliver_loudnorm: bool,
+    frame_png_rx: Option<Receiver<Result<PathBuf, String>>>,
+    show_safe_margins: bool,
+    show_center_cross: bool,
+    monitor_snap_guide: (bool, bool),
+    adaptive_triggered: bool,
+    lag_since: Option<Instant>,
     last_autosave: Instant,
     show_new_project: bool,
     np_name: String,
@@ -678,6 +861,13 @@ impl App {
             _ => Page::Edit,
         };
         let (loader_tx, loader_rx) = std::sync::mpsc::channel();
+        let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
+        let settings = load_settings();
+        let font_path_label = match ves_media::resolved_font_path() {
+            Ok(path) => path.display().to_string(),
+            Err(e) => e.to_string(),
+        };
+        let guides_env = std::env::var("VES_GUIDES").is_ok();
         let mut app = App {
             editor,
             project_path,
@@ -706,7 +896,30 @@ impl App {
             header_resize: None,
             status,
             preview: PreviewCache::default(),
-            export: None,
+            settings,
+            preview_debounce_until: None,
+            telop_error: None,
+            font_path_label,
+            proxy_entries: Vec::new(),
+            proxy_running: None,
+            proxy_tx,
+            proxy_rx,
+            show_subtitle_panel: std::env::var("VES_SUBTITLE_PANEL").is_ok(),
+            sub_language: SubLang::Ja,
+            sub_model: ves_media::WhisperModel::Small,
+            sub_style: 0,
+            sub_job: None,
+            sub_last_result: None,
+            export_queue: Vec::new(),
+            queue_running: None,
+            next_queue_id: 1,
+            deliver_loudnorm: false,
+            frame_png_rx: None,
+            show_safe_margins: guides_env,
+            show_center_cross: guides_env,
+            monitor_snap_guide: (false, false),
+            adaptive_triggered: false,
+            lag_since: None,
             last_autosave: Instant::now(),
             show_new_project: false,
             np_name: "無題のプロジェクト".to_string(),
@@ -785,22 +998,55 @@ impl App {
             loader_rx,
             media_grid: true,
         };
+        if let Some(path) = app.project_path.clone() {
+            app.remember_recent(&path);
+        }
         app.request_all_media_assets();
+        if std::env::var("VES_DEMO_QUEUE").is_ok() {
+            // Screenshot/demo seed: two pending jobs (1080p +
+            // vertical, loudnorm on) so the queue UI is visible.
+            app.deliver_loudnorm = true;
+            let base = app
+                .project_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(std::env::temp_dir);
+            for preset in [DeliverPreset::Youtube1080, DeliverPreset::Vertical] {
+                let slug = match preset {
+                    DeliverPreset::Vertical => "vertical",
+                    _ => "1080p",
+                };
+                let out = base.join(format!("demo-{slug}.mp4"));
+                app.enqueue_export_job(preset, out, true);
+            }
+        }
         if page_env.is_some() {
             // Screenshot/demo mode: preselect a keyframed clip under
             // the playhead (so the keyframe strip shows diamonds) and
             // load the first media into the source monitor.
-            let demo_clip = app
-                .editor
-                .project
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Video)
-                .find_map(|t| {
-                    t.clip_at(playhead)
-                        .filter(|c| !c.keyframes.pos_x.is_empty())
-                        .map(|c| (t.id, c.id, c.keyframes.pos_x[0].t))
-                });
+            let demo_clip = if std::env::var("VES_SELECT_TEXT").is_ok() {
+                app.editor
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .find_map(|t| {
+                        t.clip_at(playhead)
+                            .filter(|c| c.is_text())
+                            .map(|c| (t.id, c.id, 0.0))
+                    })
+            } else {
+                app.editor
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .find_map(|t| {
+                        t.clip_at(playhead)
+                            .filter(|c| !c.keyframes.pos_x.is_empty())
+                            .map(|c| (t.id, c.id, c.keyframes.pos_x[0].t))
+                    })
+            };
             if let Some((track_id, clip_id, kf_t)) = demo_clip {
                 app.selected_clip = Some((track_id, clip_id));
                 app.selected_track = Some(track_id);
@@ -827,9 +1073,45 @@ impl App {
         self.status = msg.into();
     }
 
+    fn save_settings(&self) {
+        let path = settings_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&self.settings) {
+            let _ = std::fs::write(&path, text);
+        }
+    }
+
+    fn remember_recent(&mut self, path: &Path) {
+        let entry = path.to_string_lossy().into_owned();
+        self.settings.recent_projects.retain(|p| p != &entry);
+        self.settings.recent_projects.insert(0, entry);
+        self.settings.recent_projects.truncate(8);
+        self.save_settings();
+    }
+
+    /// Immediate preview invalidation (structural edits, seeks…).
     fn bump_rev(&mut self) {
         self.edit_rev += 1;
         self.engine_dirty = true;
+        self.preview_debounce_until = None;
+    }
+
+    /// Debounced preview invalidation for telop text / colour /
+    /// size sliders: the previous frame stays on screen and the
+    /// preview engine restarts only once input settles (~400ms),
+    /// instead of on every keystroke / slider tick.
+    fn bump_rev_debounced(&mut self) {
+        self.edit_rev += 1;
+        self.engine_dirty = true;
+        self.preview_debounce_until = Some(Instant::now() + PREVIEW_DEBOUNCE);
+    }
+
+    fn preview_debounce_remaining(&self) -> Option<Duration> {
+        self.preview_debounce_until
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .filter(|d| !d.is_zero())
     }
 
     fn report<T>(&mut self, result: Result<T, ves_core::EditError>, ok_msg: &str) -> Option<T> {
@@ -929,6 +1211,13 @@ impl App {
         self.bump_rev();
     }
 
+    fn touch_snapshot_debounced(&mut self) {
+        if let Some(s) = &mut self.snapshot {
+            s.last_change = Instant::now();
+        }
+        self.bump_rev_debounced();
+    }
+
     /// Replays the live-edited clip state through the editor: restore
     /// the snapshot, then apply the final values with editor calls.
     /// Transform/effects/text/volume each become one undo step;
@@ -937,6 +1226,14 @@ impl App {
         let Some(snap) = self.snapshot.take() else {
             return;
         };
+        // The live edits already bumped the revision (and possibly
+        // already restarted the preview). Committing replays the
+        // same final state through the editor, so it must not bump
+        // again — that double restart was part of the telop
+        // flicker. Only flush when a debounced restart is pending.
+        let flush_preview = self.preview_debounce_until.take().is_some();
+        let rev_before = self.edit_rev;
+        let engine_dirty_before = self.engine_dirty;
         let Some((_, final_clip)) = self
             .editor
             .project
@@ -984,9 +1281,9 @@ impl App {
                 }
             }
             for fkf in fin {
-                let same = orig
-                    .iter()
-                    .any(|k| (k.t - fkf.t).abs() <= ves_core::EPS && k.v == fkf.v && k.interp == fkf.interp);
+                let same = orig.iter().any(|k| {
+                    (k.t - fkf.t).abs() <= ves_core::EPS && k.v == fkf.v && k.interp == fkf.interp
+                });
                 if !same {
                     let r = self
                         .editor
@@ -1008,7 +1305,11 @@ impl App {
         if any {
             self.set_status("変更を適用しました");
         }
-        self.bump_rev();
+        self.edit_rev = rev_before;
+        self.engine_dirty = engine_dirty_before;
+        if flush_preview {
+            self.bump_rev();
+        }
     }
 
     /// Sets an animatable property live (keyframe at the playhead when
@@ -1051,7 +1352,8 @@ impl App {
         if let Some(clip) = self.editor.project.clip_mut(clip_id) {
             clip.effects = effects.clamped();
         }
-        self.touch_snapshot();
+        // Sliders: debounce the preview restart like telop edits.
+        self.touch_snapshot_debounced();
     }
 
     fn live_set_text(&mut self, clip_id: ClipId, props: TextProps) {
@@ -1061,7 +1363,74 @@ impl App {
                 *p = props;
             }
         }
-        self.touch_snapshot();
+        // Typing / colour / size: keep the previous frame and
+        // restart the preview once input settles (~400ms).
+        self.touch_snapshot_debounced();
+    }
+
+    /// Applies a telop style preset (keeping the clip's text) and
+    /// optionally a placement transform, as one gesture.
+    fn apply_text_preset(
+        &mut self,
+        clip_id: ClipId,
+        template: TextProps,
+        transform: Option<Transform>,
+        label: &str,
+    ) {
+        self.commit_snapshot();
+        self.snapshot_clip(clip_id);
+        if let Some(clip) = self.editor.project.clip_mut(clip_id) {
+            if let ClipKind::Text(p) = &mut clip.kind {
+                let text = std::mem::take(&mut p.text);
+                *p = template;
+                p.text = text;
+            }
+            if let Some(tr) = transform {
+                clip.transform.x = tr.x;
+                clip.transform.y = tr.y;
+            }
+        }
+        self.bump_rev();
+        self.commit_snapshot();
+        self.set_status(format!("プリセットを適用しました: {label}"));
+    }
+
+    /// Quick opacity fade (0.3s) at the clip head/tail. Existing
+    /// opacity keyframes elsewhere are kept; the value the fade
+    /// lands on is whatever opacity evaluates to at the fade end,
+    /// so a keyframed clip keeps its shape after the fade.
+    fn apply_opacity_fade(&mut self, clip_id: ClipId, fade_in: bool) {
+        self.commit_snapshot();
+        let Some((_, clip)) = self
+            .editor
+            .project
+            .find_clip(clip_id)
+            .map(|(t, c)| (t.id, c.clone()))
+        else {
+            return;
+        };
+        let fade = 0.3_f64.min(clip.duration / 2.0).max(0.01);
+        let mut keyframes = clip.keyframes.clone();
+        if fade_in {
+            let target = eval_prop(&clip, KeyframeProp::Opacity, fade);
+            keyframes.set(KeyframeProp::Opacity, 0.0, 0.0, Interp::Linear);
+            keyframes.set(KeyframeProp::Opacity, fade, target, Interp::Linear);
+        } else {
+            let start = (clip.duration - fade).max(0.0);
+            let from = eval_prop(&clip, KeyframeProp::Opacity, start);
+            keyframes.set(KeyframeProp::Opacity, start, from, Interp::Linear);
+            keyframes.set(KeyframeProp::Opacity, clip.duration, 0.0, Interp::Linear);
+        }
+        let result = self.editor.set_clip_keyframes(clip_id, keyframes);
+        self.report(
+            result,
+            if fade_in {
+                "フェードイン（0.3秒）を付けました"
+            } else {
+                "フェードアウト（0.3秒）を付けました"
+            },
+        );
+        self.selected_prop = KeyframeProp::Opacity;
     }
 
     // ---------- thumbnails & waveforms (background loaders) ----------
@@ -1069,6 +1438,19 @@ impl App {
     fn request_media_assets(&mut self, media: &ves_core::Media) {
         let Some(tools) = self.tools.clone() else {
             return;
+        };
+        // Thumbnails/strips/waveforms may use the proxy (preview
+        // resolution); they are display-only.
+        let media = &{
+            let mut m = media.clone();
+            m.path = ves_media::resolve_media_path(
+                &self.editor.project,
+                media,
+                ves_media::MediaUse::Preview,
+            )
+            .to_string_lossy()
+            .into_owned();
+            m
         };
         if media.kind != MediaKind::Audio
             && !self.thumbnails.contains_key(&media.id)
@@ -1190,6 +1572,678 @@ impl App {
         self.preview = PreviewCache::default();
     }
 
+    // ---------- proxies ----------
+
+    fn proxy_height(&self) -> ves_media::ProxyHeight {
+        if self.settings.proxy_height <= 540 {
+            ves_media::ProxyHeight::P540
+        } else {
+            ves_media::ProxyHeight::P720
+        }
+    }
+
+    /// Proxy folder: `proxies/` next to the project file, or the
+    /// app-data cache folder while the project is unsaved.
+    fn proxy_dir(&self) -> PathBuf {
+        match &self.project_path {
+            Some(path) => path
+                .parent()
+                .map(|d| d.join("proxies"))
+                .unwrap_or_else(|| PathBuf::from("proxies")),
+            None => ves_media::default_app_data_dir().join("proxies"),
+        }
+    }
+
+    fn proxy_entry(&self, media_id: MediaId) -> Option<&ProxyEntry> {
+        self.proxy_entries.iter().find(|e| e.media_id == media_id)
+    }
+
+    /// (badge label, colour) for a media item's proxy state.
+    fn proxy_badge(&self, media: &ves_core::Media) -> Option<(String, egui::Color32)> {
+        if media.kind != MediaKind::Video {
+            return None;
+        }
+        if let Some(entry) = self.proxy_entry(media.id) {
+            return Some(match &entry.state {
+                ProxyState::Queued => ("プロキシ待ち".to_string(), TEXT_DIM),
+                ProxyState::Running(f) => (format!("プロキシ生成中 {:.0}%", f * 100.0), ACCENT),
+                ProxyState::Failed(_) => (
+                    "プロキシ失敗".to_string(),
+                    egui::Color32::from_rgb(220, 80, 80),
+                ),
+                ProxyState::Cancelled => ("プロキシ取消".to_string(), TEXT_DIM),
+            });
+        }
+        match &media.proxy_path {
+            Some(path) if Path::new(path).is_file() => {
+                if ves_media::proxy_active(&self.editor.project, media) {
+                    Some((
+                        "プロキシ完了（使用中）".to_string(),
+                        egui::Color32::from_rgb(110, 200, 130),
+                    ))
+                } else {
+                    Some(("プロキシ完了（未使用）".to_string(), TEXT_DIM))
+                }
+            }
+            Some(_) => Some((
+                "プロキシ欠落".to_string(),
+                egui::Color32::from_rgb(230, 170, 60),
+            )),
+            None => Some(("プロキシなし".to_string(), TEXT_DIM)),
+        }
+    }
+
+    fn enqueue_proxy(&mut self, media_id: MediaId, overwrite: bool) {
+        let Some(media) = self.editor.project.media(media_id).cloned() else {
+            return;
+        };
+        if media.kind != MediaKind::Video {
+            self.set_status("プロキシは映像素材のみ生成できます");
+            return;
+        }
+        if let Some(entry) = self.proxy_entry(media_id) {
+            if matches!(entry.state, ProxyState::Queued | ProxyState::Running(_)) {
+                return;
+            }
+        }
+        self.proxy_entries.retain(|e| e.media_id != media_id);
+        self.proxy_entries.push(ProxyEntry {
+            media_id,
+            state: ProxyState::Queued,
+            overwrite,
+        });
+        self.set_status(format!(
+            "プロキシ生成をキューに追加: {}",
+            media.display_name()
+        ));
+        self.start_next_proxy();
+    }
+
+    fn start_next_proxy(&mut self) {
+        if self.proxy_running.is_some() {
+            return;
+        }
+        let Some(pos) = self
+            .proxy_entries
+            .iter()
+            .position(|e| e.state == ProxyState::Queued)
+        else {
+            return;
+        };
+        let media_id = self.proxy_entries[pos].media_id;
+        let (Some(tools), Some(media)) = (
+            self.tools.clone(),
+            self.editor.project.media(media_id).cloned(),
+        ) else {
+            self.proxy_entries[pos].state =
+                ProxyState::Failed("FFmpegまたは素材が見つかりません".to_string());
+            return;
+        };
+        self.proxy_entries[pos].state = ProxyState::Running(0.0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let tx = self.proxy_tx.clone();
+        let out_dir = self.proxy_dir();
+        let options = ves_media::ProxyOptions {
+            height: self.proxy_height(),
+            overwrite: self.proxy_entries[pos].overwrite,
+        };
+        let source = PathBuf::from(&media.path);
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let result = ves_media::generate_proxy(
+                &tools,
+                &source,
+                &out_dir,
+                &options,
+                &cancel_thread,
+                &mut |f| {
+                    let _ = progress_tx.send(ProxyMsg::Progress(media_id, f));
+                },
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(ProxyMsg::Done(media_id, result));
+        });
+        self.proxy_running = Some(ProxyRunning { media_id, cancel });
+    }
+
+    fn cancel_proxy(&mut self, media_id: MediaId) {
+        if let Some(running) = &self.proxy_running {
+            if running.media_id == media_id {
+                running.cancel.store(true, Ordering::Relaxed);
+                self.set_status("プロキシ生成をキャンセルしています…");
+                return;
+            }
+        }
+        if let Some(entry) = self
+            .proxy_entries
+            .iter_mut()
+            .find(|e| e.media_id == media_id)
+        {
+            if entry.state == ProxyState::Queued {
+                entry.state = ProxyState::Cancelled;
+            }
+        }
+    }
+
+    fn delete_proxy(&mut self, media_id: MediaId) {
+        if self
+            .proxy_running
+            .as_ref()
+            .map(|r| r.media_id == media_id)
+            .unwrap_or(false)
+        {
+            self.set_status("生成中のプロキシは削除できません（先にキャンセルしてください）");
+            return;
+        }
+        if let Some(media) = self.editor.project.media(media_id).cloned() {
+            if let Some(path) = &media.proxy_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.proxy_entries.retain(|e| e.media_id != media_id);
+        let result = self.editor.set_media_proxy(media_id, None);
+        self.report(result, "プロキシを削除しました");
+        self.preview = PreviewCache::default();
+    }
+
+    fn poll_proxy(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        while let Ok(msg) = self.proxy_rx.try_recv() {
+            changed = true;
+            match msg {
+                ProxyMsg::Progress(id, f) => {
+                    if let Some(entry) = self.proxy_entries.iter_mut().find(|e| e.media_id == id) {
+                        entry.state = ProxyState::Running(f);
+                    }
+                }
+                ProxyMsg::Done(id, result) => {
+                    if self
+                        .proxy_running
+                        .as_ref()
+                        .map(|r| r.media_id == id)
+                        .unwrap_or(false)
+                    {
+                        self.proxy_running = None;
+                    }
+                    match result {
+                        Ok(path) => {
+                            self.proxy_entries.retain(|e| e.media_id != id);
+                            let name = self
+                                .editor
+                                .project
+                                .media(id)
+                                .map(|m| m.display_name().to_string())
+                                .unwrap_or_default();
+                            match self
+                                .editor
+                                .set_media_proxy(id, Some(path.to_string_lossy().into_owned()))
+                            {
+                                Ok(()) => {
+                                    self.set_status(format!(
+                                        "プロキシ生成完了: {name}（{}）",
+                                        path.display()
+                                    ));
+                                    self.preview = PreviewCache::default();
+                                    self.bump_rev();
+                                    if self.playing {
+                                        self.start_playback();
+                                    }
+                                }
+                                Err(e) => self.set_status(e.to_string()),
+                            }
+                        }
+                        Err(e) => {
+                            let cancelled = e.contains("キャンセル");
+                            if let Some(entry) =
+                                self.proxy_entries.iter_mut().find(|en| en.media_id == id)
+                            {
+                                entry.state = if cancelled {
+                                    ProxyState::Cancelled
+                                } else {
+                                    ProxyState::Failed(e.clone())
+                                };
+                            }
+                            self.set_status(e);
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.start_next_proxy();
+        }
+        if self.proxy_running.is_some()
+            || self
+                .proxy_entries
+                .iter()
+                .any(|e| e.state == ProxyState::Queued)
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// Proxy generate/delete/cancel buttons for one media item.
+    fn proxy_buttons(&mut self, ui: &mut egui::Ui, media: &ves_core::Media) {
+        if media.kind != MediaKind::Video {
+            return;
+        }
+        let state = self.proxy_entry(media.id).map(|e| e.state.clone());
+        match state {
+            Some(ProxyState::Running(_)) | Some(ProxyState::Queued) => {
+                if ui.button("プロキシ取消").clicked() {
+                    self.cancel_proxy(media.id);
+                }
+            }
+            _ => {
+                let has_proxy = media
+                    .proxy_path
+                    .as_ref()
+                    .map(|p| Path::new(p).is_file())
+                    .unwrap_or(false);
+                if ui
+                    .button(if has_proxy {
+                        "プロキシ再生成"
+                    } else {
+                        "プロキシ生成"
+                    })
+                    .clicked()
+                {
+                    self.enqueue_proxy(media.id, has_proxy);
+                }
+                if media.proxy_path.is_some() && ui.button("プロキシ削除").clicked() {
+                    self.delete_proxy(media.id);
+                }
+            }
+        }
+    }
+
+    // ---------- automatic subtitles / SRT ----------
+
+    /// Subtitle style choices: (label, template, transform). Index 0
+    /// is the subtitle look (bottom centre, translucent band); the
+    /// telop presets follow, also placed at the bottom.
+    fn subtitle_styles(&self) -> Vec<(String, TextProps, Transform)> {
+        let (default_props, transform) = ves_core::default_subtitle_style(&self.editor.project);
+        let mut styles = vec![(
+            "字幕風（下部中央・半透明背景）".to_string(),
+            default_props,
+            transform,
+        )];
+        let scale = self.editor.project.height as f64 / 1080.0;
+        for (name, mut props) in ves_core::text_presets() {
+            props.font_size *= scale;
+            styles.push((name.to_string(), props, transform));
+        }
+        styles
+    }
+
+    fn start_subtitle_job(&mut self) {
+        if self.sub_job.is_some() {
+            return;
+        }
+        let Some(tools) = self.tools.clone() else {
+            self.set_status("FFmpegが無いため自動字幕を生成できません");
+            return;
+        };
+        if self.editor.project.duration() <= 0.0 {
+            self.set_status("タイムラインにクリップがありません");
+            return;
+        }
+        self.commit_snapshot();
+        self.stop_playback();
+        let styles = self.subtitle_styles();
+        let (_, template, transform) = styles[self.sub_style.min(styles.len() - 1)].clone();
+        let project = self.editor.project.clone();
+        let model = self.sub_model;
+        let language = self.sub_language.code().to_string();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let (tx, rx): (Sender<SubtitleMsg>, Receiver<SubtitleMsg>) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let app_data = ves_media::default_app_data_dir();
+            let run = |tx: &Sender<SubtitleMsg>| -> Result<Vec<ves_core::SubtitleSegment>, String> {
+                let _ = tx.send(SubtitleMsg::Phase("whisper.cpp 本体を確認中…".to_string()));
+                let dl_tx = tx.clone();
+                let cli = ves_media::ensure_whisper_cli(&app_data, &cancel_thread, &mut |p| {
+                    let _ = dl_tx.send(SubtitleMsg::Download(p.downloaded_bytes, p.total_bytes));
+                })
+                .map_err(|e| e.to_string())?;
+                let _ = tx.send(SubtitleMsg::Phase(format!(
+                    "モデル（{}）を確認中…",
+                    model.label()
+                )));
+                let dl_tx = tx.clone();
+                let model_path =
+                    ves_media::ensure_whisper_model(&app_data, model, &cancel_thread, &mut |p| {
+                        let _ =
+                            dl_tx.send(SubtitleMsg::Download(p.downloaded_bytes, p.total_bytes));
+                    })
+                    .map_err(|e| e.to_string())?;
+                let tmp_dir = app_data.join("subtitle-tmp");
+                std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+                let wav = tmp_dir.join("timeline-16k.wav");
+                let _ = tx.send(SubtitleMsg::Phase(
+                    "タイムライン音声を書き出し中…".to_string(),
+                ));
+                let frac_tx = tx.clone();
+                ves_media::export_timeline_wav16k(
+                    &tools,
+                    &project,
+                    &wav,
+                    &cancel_thread,
+                    &mut |f| {
+                        let _ = frac_tx.send(SubtitleMsg::Fraction(Some(f)));
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                let _ = tx.send(SubtitleMsg::Phase("文字起こし中…".to_string()));
+                let frac_tx = tx.clone();
+                let segments = ves_media::transcribe(
+                    &cli,
+                    &model_path,
+                    &wav,
+                    &language,
+                    &cancel_thread,
+                    &mut |p| {
+                        let _ = frac_tx.send(SubtitleMsg::Fraction(p.fraction));
+                    },
+                )
+                .map_err(|e| e.to_string());
+                let _ = std::fs::remove_file(&wav);
+                let segments = segments?;
+                Ok(ves_core::split_long_segments(
+                    &segments,
+                    ves_core::DEFAULT_MAX_SUBTITLE_CHARS,
+                ))
+            };
+            let result = run(&tx);
+            let _ = tx.send(SubtitleMsg::Done(result));
+        });
+        self.sub_job = Some(SubtitleRunning {
+            receiver: rx,
+            cancel,
+            started: Instant::now(),
+            phase: "開始中…".to_string(),
+            fraction: None,
+            download: None,
+            template,
+            transform,
+            track_name: "字幕（自動）".to_string(),
+        });
+        self.sub_last_result = None;
+        self.set_status("自動字幕を生成中…（キャンセルできます）");
+    }
+
+    fn poll_subtitle(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.sub_job else {
+            return;
+        };
+        let mut done: Option<Result<Vec<ves_core::SubtitleSegment>, String>> = None;
+        while let Ok(msg) = job.receiver.try_recv() {
+            match msg {
+                SubtitleMsg::Phase(phase) => {
+                    job.phase = phase;
+                    job.fraction = None;
+                    job.download = None;
+                }
+                SubtitleMsg::Download(bytes, total) => {
+                    job.download = Some((bytes, total));
+                }
+                SubtitleMsg::Fraction(f) => job.fraction = f,
+                SubtitleMsg::Done(result) => done = Some(result),
+            }
+        }
+        if let Some(result) = done {
+            let job = self.sub_job.take().unwrap();
+            let elapsed = job.started.elapsed().as_secs_f64();
+            match result {
+                Ok(segments) if segments.is_empty() => {
+                    let msg = "音声から字幕を検出できませんでした".to_string();
+                    self.sub_last_result = Some(msg.clone());
+                    self.set_status(msg);
+                }
+                Ok(segments) => {
+                    let result = self.editor.add_subtitle_track(
+                        job.track_name.clone(),
+                        &segments,
+                        &job.template,
+                        job.transform,
+                    );
+                    match result {
+                        Ok((track_id, count)) => {
+                            self.selected_track = Some(track_id);
+                            self.bump_rev();
+                            let msg = format!(
+                                "字幕クリップ {count} 件を追加しました（所要 {elapsed:.1} 秒、Undoでまとめて戻せます）"
+                            );
+                            self.sub_last_result = Some(msg.clone());
+                            self.set_status(msg);
+                        }
+                        Err(e) => {
+                            self.sub_last_result = Some(e.to_string());
+                            self.set_status(e.to_string());
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.sub_last_result = Some(e.clone());
+                    self.set_status(e);
+                }
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn import_srt(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("SRT字幕を読み込む")
+            .add_filter("SRT字幕", &["srt"])
+            .pick_file()
+        else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_status(format!("SRTを読めませんでした: {e}"));
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let segments = ves_core::parse_srt(&text);
+        if segments.is_empty() {
+            self.set_status("SRTに字幕が見つかりませんでした");
+            return;
+        }
+        let styles = self.subtitle_styles();
+        let (_, template, transform) = styles[self.sub_style.min(styles.len() - 1)].clone();
+        let name = path
+            .file_stem()
+            .map(|n| format!("字幕（{}）", n.to_string_lossy()))
+            .unwrap_or_else(|| "字幕（SRT）".to_string());
+        let result = self
+            .editor
+            .add_subtitle_track(name, &segments, &template, transform);
+        match result {
+            Ok((track_id, count)) => {
+                self.selected_track = Some(track_id);
+                self.bump_rev();
+                self.set_status(format!(
+                    "SRTから字幕クリップ {count} 件を追加しました（Undoでまとめて戻せます）"
+                ));
+            }
+            Err(e) => self.set_status(e.to_string()),
+        }
+    }
+
+    fn export_srt(&mut self) {
+        // Selected track first, then the selected clip's track.
+        let track_id = self
+            .selected_track
+            .or_else(|| self.selected_clip.map(|(t, _)| t));
+        let track = track_id.and_then(|id| self.editor.project.track(id).cloned());
+        let Some(track) = track.filter(|t| t.clips.iter().any(|c| c.is_text())) else {
+            self.set_status("字幕トラックを選択してください（タイムラインのトラック名をクリック）");
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("SRT字幕を書き出す")
+            .add_filter("SRT字幕", &["srt"])
+            .set_file_name(format!("{}.srt", self.editor.project.name))
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, ves_core::track_to_srt(&track)) {
+            Ok(()) => self.set_status(format!(
+                "SRTを書き出しました: {}（{} 件）",
+                path.display(),
+                track.clips.iter().filter(|c| c.is_text()).count()
+            )),
+            Err(e) => self.set_status(format!("SRTの書き出しに失敗しました: {e}")),
+        }
+    }
+
+    fn subtitle_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_subtitle_panel {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("自動字幕")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                let app_data = ves_media::default_app_data_dir();
+                let status = ves_media::whisper_status(&app_data);
+                ui.label(format!(
+                    "whisper.cpp 本体: {}",
+                    if status.cli_path.is_some() {
+                        "導入済み"
+                    } else {
+                        "未導入"
+                    }
+                ));
+                for model in [ves_media::WhisperModel::Base, ves_media::WhisperModel::Small] {
+                    let installed = status
+                        .models
+                        .iter()
+                        .find(|(m, _, _)| *m == model)
+                        .map(|(_, _, size)| format!("導入済み（{}）", fmt_bytes(*size)));
+                    ui.label(format!(
+                        "モデル {}: {}",
+                        model.label(),
+                        installed.unwrap_or_else(|| "未導入".to_string())
+                    ));
+                }
+                if !status.is_ready(self.sub_model) {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 60),
+                        format!(
+                            "初回生成時は whisper.cpp 本体とモデル（{}）をダウンロードします。回線状況により時間がかかります。",
+                            fmt_bytes(self.sub_model.approx_size_bytes())
+                        ),
+                    );
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("言語:");
+                    ui.selectable_value(&mut self.sub_language, SubLang::Ja, SubLang::Ja.label());
+                    ui.selectable_value(
+                        &mut self.sub_language,
+                        SubLang::Auto,
+                        SubLang::Auto.label(),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("モデル:");
+                    for model in [
+                        ves_media::WhisperModel::Base,
+                        ves_media::WhisperModel::Small,
+                    ] {
+                        ui.selectable_value(&mut self.sub_model, model, model.label());
+                    }
+                });
+                let styles = self.subtitle_styles();
+                ui.horizontal(|ui| {
+                    ui.label("スタイル:");
+                    egui::ComboBox::from_id_salt("subtitle_style")
+                        .selected_text(
+                            styles[self.sub_style.min(styles.len() - 1)].0.clone(),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (i, (name, _, _)) in styles.iter().enumerate() {
+                                ui.selectable_value(&mut self.sub_style, i, name);
+                            }
+                        });
+                });
+                ui.separator();
+                if let Some(job) = &self.sub_job {
+                    ui.label(format!(
+                        "{}（経過 {:.0} 秒）",
+                        job.phase,
+                        job.started.elapsed().as_secs_f64()
+                    ));
+                    if let Some((bytes, total)) = job.download {
+                        let frac = total
+                            .filter(|t| *t > 0)
+                            .map(|t| bytes as f32 / t as f32)
+                            .unwrap_or(0.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(360.0)
+                                .text(match total {
+                                    Some(t) => format!(
+                                        "{} / {}",
+                                        fmt_bytes(bytes),
+                                        fmt_bytes(t)
+                                    ),
+                                    None => fmt_bytes(bytes),
+                                }),
+                        );
+                    } else if let Some(f) = job.fraction {
+                        ui.add(
+                            egui::ProgressBar::new(f as f32)
+                                .desired_width(360.0)
+                                .text(format!("{:.0}%", f * 100.0)),
+                        );
+                    } else {
+                        ui.spinner();
+                    }
+                    if ui.button("キャンセル").clicked() {
+                        if let Some(job) = &self.sub_job {
+                            job.cancel.store(true, Ordering::Relaxed);
+                        }
+                        self.set_status("自動字幕をキャンセルしています…");
+                    }
+                } else {
+                    if ui.button("自動字幕を生成").clicked() {
+                        self.start_subtitle_job();
+                    }
+                    if let Some(result) = &self.sub_last_result {
+                        ui.label(result);
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("SRTインポート…").clicked() {
+                        self.import_srt();
+                    }
+                    if ui.button("選択字幕トラックをSRTエクスポート…").clicked() {
+                        self.export_srt();
+                    }
+                });
+                ui.label(
+                    "生成された字幕は新しい映像トラックにテロップクリップとして並びます（1回のUndoでまとめて戻せます）。",
+                );
+            });
+        if !open {
+            self.show_subtitle_panel = false;
+        }
+    }
+
     // ---------- streaming playback + shuttle ----------
 
     fn start_playback_rate(&mut self, rate: f64) {
@@ -1207,10 +2261,21 @@ impl App {
             self.set_status("FFmpegが無いため再生できません");
             return;
         };
-        match PreviewEngine::start(&tools, &self.editor.project, self.playhead, self.preview_scale)
-        {
-            Ok(engine) => self.engine = Some(engine),
+        self.preview_debounce_until = None;
+        match PreviewEngine::start(
+            &tools,
+            &self.editor.project,
+            self.playhead,
+            self.preview_scale,
+        ) {
+            Ok(engine) => {
+                self.engine = Some(engine);
+                self.telop_error = None;
+            }
             Err(e) => {
+                // e.g. telop rendering failed (no font): surface it
+                // instead of silently showing nothing.
+                self.telop_error = Some(e.to_string());
                 self.set_status(e.to_string());
                 return;
             }
@@ -1330,10 +2395,17 @@ impl App {
             return;
         }
         if self.engine_dirty {
-            let rate = self.shuttle_rate;
-            self.start_playback_rate(rate);
-            return;
+            if let Some(remaining) = self.preview_debounce_remaining() {
+                // Telop/slider edit settling: keep the current
+                // stream (previous picture) until input stops.
+                ctx.request_repaint_after(remaining);
+            } else {
+                let rate = self.shuttle_rate;
+                self.start_playback_rate(rate);
+                return;
+            }
         }
+        self.check_adaptive_preview(ctx);
         if let Some(audio) = &self.audio {
             self.playhead = audio.position_seconds();
         } else if let Some((anchor, t0, rate)) = self.play_anchor {
@@ -1345,6 +2417,40 @@ impl App {
             self.stop_playback();
         }
         ctx.request_repaint();
+    }
+
+    /// Adaptive preview resolution: when frame supply lags the
+    /// playhead by >1.2s for >2s at 1x, drop to 1/4 and say so.
+    /// One-way (no oscillation); the user can raise it again in
+    /// the monitor / 表示 menu.
+    fn check_adaptive_preview(&mut self, ctx: &egui::Context) {
+        if !self.settings.adaptive_preview
+            || self.preview_scale == PreviewScale::Quarter
+            || (self.shuttle_rate - 1.0).abs() > 1e-9
+        {
+            self.lag_since = None;
+            return;
+        }
+        let lag = self
+            .engine
+            .as_ref()
+            .map(|e| self.playhead - e.current_pts())
+            .unwrap_or(0.0);
+        if lag > 1.2 {
+            let since = *self.lag_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(2) {
+                self.preview_scale = PreviewScale::Quarter;
+                self.adaptive_triggered = true;
+                self.lag_since = None;
+                self.set_status(
+                    "フレーム供給が遅れているためプレビュー解像度を1/4に下げました（モニタの解像度メニューで戻せます）",
+                );
+                self.bump_rev();
+                let _ = ctx;
+            }
+        } else {
+            self.lag_since = None;
+        }
     }
 
     /// Uploads the newest engine frame (if any) to the monitor texture.
@@ -1373,8 +2479,11 @@ impl App {
             match &mut self.engine_tex {
                 Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
                 None => {
-                    self.engine_tex =
-                        Some(ctx.load_texture("program-monitor", image, egui::TextureOptions::LINEAR));
+                    self.engine_tex = Some(ctx.load_texture(
+                        "program-monitor",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
                 }
             }
             self.engine_tex_pts = new_pts;
@@ -1405,6 +2514,12 @@ impl App {
             return;
         }
         if self.still_engine.is_none() {
+            if let Some(remaining) = self.preview_debounce_remaining() {
+                // Telop/slider input still settling: keep showing
+                // the previous frame, do not restart yet.
+                ctx.request_repaint_after(remaining);
+                return;
+            }
             if self.still_changed_at.elapsed() < Duration::from_millis(120) {
                 ctx.request_repaint_after(Duration::from_millis(30));
                 return;
@@ -1424,9 +2539,13 @@ impl App {
                 Ok(engine) => {
                     self.still_start_rev = self.edit_rev;
                     self.still_engine = Some(engine);
+                    self.telop_error = None;
                 }
-                Err(_) => {
-                    // Leave the single-shot fallback on screen.
+                Err(e) => {
+                    // Telop rendering / font errors must be visible;
+                    // the previous frame stays on screen.
+                    self.telop_error = Some(e.to_string());
+                    self.set_status(e.to_string());
                     self.still_rev = self.edit_rev;
                     self.still_t = self.playhead;
                     return;
@@ -1448,8 +2567,11 @@ impl App {
                 match &mut self.still_tex {
                     Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
                     None => {
-                        self.still_tex =
-                            Some(ctx.load_texture("still-monitor", image, egui::TextureOptions::LINEAR));
+                        self.still_tex = Some(ctx.load_texture(
+                            "still-monitor",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
                     }
                 }
                 self.still_rgba = Some((w, h, rgba));
@@ -1538,7 +2660,9 @@ impl App {
             .project
             .track(track)
             .and_then(|t| t.clip_at(at))
-            .filter(|c| at > c.timeline_start + ves_core::EPS && at < c.timeline_end() - ves_core::EPS)
+            .filter(|c| {
+                at > c.timeline_start + ves_core::EPS && at < c.timeline_end() - ves_core::EPS
+            })
             .map(|c| c.id);
         if let Some(clip) = target {
             self.editor.split_clip(track, clip, at)?;
@@ -1735,6 +2859,7 @@ impl App {
                 self.editor.mark_saved();
                 self.last_autosave = Instant::now();
                 self.set_status(format!("保存しました: {}", path.display()));
+                self.remember_recent(&path);
                 self.project_path = Some(path);
             }
             Err(e) => self.set_status(e.to_string()),
@@ -1749,6 +2874,10 @@ impl App {
         else {
             return;
         };
+        self.open_project_path(path);
+    }
+
+    fn open_project_path(&mut self, path: PathBuf) {
         let (load_path, recovered) = match core_io::find_recovery(&path) {
             Some(auto) => (auto, true),
             None => (path.clone(), false),
@@ -1767,6 +2896,11 @@ impl App {
                 self.source_media = None;
                 self.playhead = 0.0;
                 self.tl_scroll = egui::Vec2::ZERO;
+                self.proxy_entries.clear();
+                self.telop_error = None;
+                if let Some(path) = self.project_path.clone() {
+                    self.remember_recent(&path);
+                }
                 self.clear_media_caches();
                 self.request_all_media_assets();
                 self.last_autosave = Instant::now();
@@ -1777,7 +2911,12 @@ impl App {
                     self.set_status("プロジェクトを開きました");
                 }
             }
-            Err(e) => self.set_status(e.to_string()),
+            Err(e) => {
+                let entry = path.to_string_lossy().into_owned();
+                self.settings.recent_projects.retain(|p| p != &entry);
+                self.save_settings();
+                self.set_status(e.to_string());
+            }
         }
     }
 
@@ -1791,8 +2930,8 @@ impl App {
             .add_filter(
                 "動画・音声・画像",
                 &[
-                    "mp4", "mov", "mkv", "webm", "avi", "mp3", "wav", "m4a", "aac", "flac",
-                    "png", "jpg", "jpeg", "webp", "bmp",
+                    "mp4", "mov", "mkv", "webm", "avi", "mp3", "wav", "m4a", "aac", "flac", "png",
+                    "jpg", "jpeg", "webp", "bmp",
                 ],
             )
             .pick_files()
@@ -1814,6 +2953,9 @@ impl App {
                     );
                     if let Some(media) = self.editor.project.media(id).cloned() {
                         self.request_media_assets(&media);
+                        if self.settings.auto_proxy && media.kind == MediaKind::Video {
+                            self.enqueue_proxy(id, false);
+                        }
                     }
                     added += 1;
                 }
@@ -1838,11 +2980,20 @@ impl App {
     /// not an editor command, so this is not undoable (stated in the
     /// status line).
     fn delete_media(&mut self, media_id: MediaId) {
+        if self
+            .proxy_entry(media_id)
+            .map(|e| matches!(e.state, ProxyState::Queued | ProxyState::Running(_)))
+            .unwrap_or(false)
+        {
+            self.set_status("プロキシ生成中の素材は削除できません（先に取消してください）");
+            return;
+        }
         if self.media_in_use(media_id) {
             self.set_status("使用中の素材は削除できません");
             return;
         }
         self.editor.project.media.retain(|m| m.id != media_id);
+        self.proxy_entries.retain(|e| e.media_id != media_id);
         self.editor.dirty = true;
         self.thumbnails.remove(&media_id);
         self.waveforms.remove(&media_id);
@@ -1886,7 +3037,10 @@ impl App {
                 self.selected_clip = Some((track, clip_id));
                 self.selected_track = Some(track);
                 self.bump_rev();
-                self.set_status(format!("{} をタイムラインに追加しました", media.display_name()));
+                self.set_status(format!(
+                    "{} をタイムラインに追加しました",
+                    media.display_name()
+                ));
             }
             Err(e) => self.set_status(e.to_string()),
         }
@@ -1903,9 +3057,10 @@ impl App {
             .project
             .track(track)
             .map(|t| {
-                t.clips
-                    .iter()
-                    .any(|c| start < c.timeline_end() - ves_core::EPS && c.timeline_start < start + 3.0 - ves_core::EPS)
+                t.clips.iter().any(|c| {
+                    start < c.timeline_end() - ves_core::EPS
+                        && c.timeline_start < start + 3.0 - ves_core::EPS
+                })
             })
             .unwrap_or(false);
         if occupied {
@@ -1936,39 +3091,176 @@ impl App {
         }
     }
 
-    fn start_export_with(&mut self, out: PathBuf, options: ves_media::ExportOptions) {
+    // ---------- export queue ----------
+
+    /// Queues one export job with a project snapshot (preset
+    /// resolution applied to the snapshot only, so the project
+    /// itself is not resized and different presets can queue
+    /// together). Returns the job id.
+    fn enqueue_export_job(
+        &mut self,
+        preset: DeliverPreset,
+        out_path: PathBuf,
+        loudnorm: bool,
+    ) -> u64 {
+        // Avoid two queued jobs writing the same file.
+        let mut out_path = out_path;
+        if self.export_queue.iter().any(|j| j.out_path == out_path) {
+            let stem = out_path
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "output".to_string());
+            let ext = out_path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "mp4".to_string());
+            let slug = match preset {
+                DeliverPreset::Youtube1080 => "1080p",
+                DeliverPreset::Youtube4k => "4k",
+                DeliverPreset::Vertical => "vertical",
+                DeliverPreset::HighQuality => "hq",
+            };
+            let mut candidate = out_path.with_file_name(format!("{stem}-{slug}.{ext}"));
+            let mut n = 2;
+            while self.export_queue.iter().any(|j| j.out_path == candidate) {
+                candidate = out_path.with_file_name(format!("{stem}-{slug}-{n}.{ext}"));
+                n += 1;
+            }
+            out_path = candidate;
+        }
+        let mut project = self.editor.project.clone();
+        if let Some((w, h)) = preset.resolution() {
+            project.width = w;
+            project.height = h;
+        }
+        let id = self.next_queue_id;
+        self.next_queue_id += 1;
+        let label = format!(
+            "{}（{}x{}{}）",
+            preset.label(),
+            project.width,
+            project.height,
+            if loudnorm { " / -14 LUFS" } else { "" }
+        );
+        self.export_queue.push(QueueJobUi {
+            id,
+            label,
+            out_path,
+            state: ves_media::JobState::Pending,
+            progress: 0.0,
+            encoder: None,
+            loudness: None,
+            loudness_error: None,
+            project,
+            options: ves_media::ExportOptions {
+                encoder: self.deliver_encoder.clone(),
+                audio_bitrate_kbps: preset.audio_kbps(),
+                cancel: None,
+                loudnorm,
+            },
+        });
+        id
+    }
+
+    fn start_export_queue(&mut self) {
+        if self.queue_running.is_some() {
+            return;
+        }
         let Some(tools) = self.tools.clone() else {
             self.set_status("FFmpegが無いため書き出せません");
             return;
         };
-        if self.editor.project.duration() <= 0.0 {
+        let pending: Vec<ves_media::ExportJob> = self
+            .export_queue
+            .iter()
+            .filter(|j| j.state == ves_media::JobState::Pending)
+            .map(|j| ves_media::ExportJob {
+                project: j.project.clone(),
+                out_path: j.out_path.clone(),
+                options: j.options.clone(),
+            })
+            .collect();
+        let job_ids: Vec<u64> = self
+            .export_queue
+            .iter()
+            .filter(|j| j.state == ves_media::JobState::Pending)
+            .map(|j| j.id)
+            .collect();
+        if pending.is_empty() {
+            self.set_status("書き出しキューに待機中のジョブがありません");
+            return;
+        }
+        if pending.iter().any(|j| j.project.duration() <= 0.0) {
             self.set_status("タイムラインにクリップがありません");
             return;
         }
         self.stop_playback();
-        let cancel = options
-            .cancel
-            .clone()
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let project = self.editor.project.clone();
-        let (tx, rx): (Sender<ExportMessage>, Receiver<ExportMessage>) =
-            std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let stop_thread = Arc::clone(&stop_all);
+        let (tx, rx): (Sender<QueueMsg>, Receiver<QueueMsg>) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let result = ves_media::export_mp4(&tools, &project, &out, &options, &mut |p| {
-                let _ = progress_tx.send(ExportMessage::Progress(p));
-            })
-            .map_err(|e| e.to_string());
-            let _ = tx.send(ExportMessage::Done(result));
+            // Jobs run one at a time through the backend queue
+            // (one job per call) so loudness can be measured right
+            // after each job and a single job can be cancelled
+            // without stopping the rest of the queue.
+            for (pos, job) in pending.iter().enumerate() {
+                if stop_thread.load(Ordering::Relaxed) {
+                    let _ = tx.send(QueueMsg::Event(ves_media::QueueEvent::Finished {
+                        index: pos,
+                        state: ves_media::JobState::Cancelled,
+                    }));
+                    continue;
+                }
+                cancel_thread.store(false, Ordering::Relaxed);
+                let event_tx = tx.clone();
+                let outcomes = ves_media::run_export_queue(
+                    &tools,
+                    std::slice::from_ref(job),
+                    &cancel_thread,
+                    &mut |event| {
+                        let event = match event {
+                            ves_media::QueueEvent::Started { .. } => {
+                                ves_media::QueueEvent::Started { index: pos }
+                            }
+                            ves_media::QueueEvent::Progress { fraction, .. } => {
+                                ves_media::QueueEvent::Progress {
+                                    index: pos,
+                                    fraction,
+                                }
+                            }
+                            ves_media::QueueEvent::Finished { state, .. } => {
+                                ves_media::QueueEvent::Finished { index: pos, state }
+                            }
+                        };
+                        let _ = event_tx.send(QueueMsg::Event(event));
+                    },
+                );
+                if let Some(outcome) = outcomes.into_iter().next() {
+                    if let Some(report) = &outcome.report {
+                        let _ = tx.send(QueueMsg::Report(pos, report.encoder.clone()));
+                    }
+                    if outcome.state == ves_media::JobState::Done && job.options.loudnorm {
+                        let measured = ves_media::measure_loudness(&tools, &job.out_path)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(QueueMsg::Loudness(pos, measured));
+                    }
+                }
+            }
+            let _ = tx.send(QueueMsg::AllDone);
         });
-        self.export = Some(ExportRunning {
+        self.queue_running = Some(QueueRunning {
             receiver: rx,
-            progress: 0.0,
             cancel,
+            stop_all,
+            job_ids,
         });
-        self.set_status("書き出し中…（キャンセルできます）");
+        self.set_status("書き出しキューを実行中…");
     }
 
+    /// Quick export (menu): queue one job with the current deliver
+    /// settings and run the queue.
     fn start_export(&mut self) {
         let Some(out) = rfd::FileDialog::new()
             .set_title("MP4を書き出す")
@@ -1978,47 +3270,170 @@ impl App {
         else {
             return;
         };
-        let options = ves_media::ExportOptions {
-            cancel: Some(Arc::new(AtomicBool::new(false))),
-            ..Default::default()
-        };
-        self.start_export_with(out, options);
+        let preset = self.deliver_preset;
+        let loudnorm = self.deliver_loudnorm;
+        self.enqueue_export_job(preset, out, loudnorm);
+        self.start_export_queue();
     }
 
-    fn cancel_export(&mut self) {
-        if let Some(running) = &self.export {
+    fn cancel_queue_job(&mut self) {
+        if let Some(running) = &self.queue_running {
             running.cancel.store(true, Ordering::Relaxed);
-            self.set_status("書き出しをキャンセルしています…");
+            self.set_status("現在の書き出しジョブをキャンセルしています…");
         }
     }
 
-    fn poll_export(&mut self) {
-        let Some(running) = &mut self.export else {
+    fn cancel_export_queue(&mut self) {
+        if let Some(running) = &self.queue_running {
+            running.stop_all.store(true, Ordering::Relaxed);
+            running.cancel.store(true, Ordering::Relaxed);
+            self.set_status("書き出しキュー全体をキャンセルしています…");
+        }
+    }
+
+    fn poll_export_queue(&mut self, ctx: &egui::Context) {
+        let Some(running) = &mut self.queue_running else {
             return;
         };
-        let mut done: Option<Result<ves_media::ExportReport, String>> = None;
+        let job_ids = running.job_ids.clone();
+        let mut messages = Vec::new();
         while let Ok(msg) = running.receiver.try_recv() {
+            messages.push(msg);
+        }
+        let mut all_done = false;
+        let mut status: Option<String> = None;
+        for msg in messages {
             match msg {
-                ExportMessage::Progress(p) => running.progress = p,
-                ExportMessage::Done(result) => done = Some(result),
+                QueueMsg::Event(event) => {
+                    let (index, apply): (usize, fn(&mut QueueJobUi, &ves_media::QueueEvent)) =
+                        match &event {
+                            ves_media::QueueEvent::Started { index } => (*index, |j, _| {
+                                j.state = ves_media::JobState::Running;
+                                j.progress = 0.0;
+                            }),
+                            ves_media::QueueEvent::Progress { index, .. } => (*index, |j, e| {
+                                if let ves_media::QueueEvent::Progress { fraction, .. } = e {
+                                    j.progress = *fraction;
+                                }
+                            }),
+                            ves_media::QueueEvent::Finished { index, .. } => (*index, |j, e| {
+                                if let ves_media::QueueEvent::Finished { state, .. } = e {
+                                    j.state = state.clone();
+                                    if j.state == ves_media::JobState::Done {
+                                        j.progress = 1.0;
+                                    }
+                                }
+                            }),
+                        };
+                    if let Some(id) = job_ids.get(index) {
+                        if let Some(job) = self.export_queue.iter_mut().find(|j| j.id == *id) {
+                            apply(job, &event);
+                            if let ves_media::QueueEvent::Finished { state, .. } = &event {
+                                status = Some(match state {
+                                    ves_media::JobState::Done => {
+                                        format!("書き出し完了: {}", job.out_path.display())
+                                    }
+                                    ves_media::JobState::Failed(e) => {
+                                        format!("書き出し失敗（{}）: {e}", job.label)
+                                    }
+                                    ves_media::JobState::Cancelled => {
+                                        format!("書き出しをキャンセルしました: {}", job.label)
+                                    }
+                                    _ => continue,
+                                });
+                            }
+                        }
+                    }
+                }
+                QueueMsg::Report(index, encoder) => {
+                    if let Some(id) = job_ids.get(index) {
+                        if let Some(job) = self.export_queue.iter_mut().find(|j| j.id == *id) {
+                            job.encoder = Some(encoder);
+                        }
+                    }
+                }
+                QueueMsg::Loudness(index, measured) => {
+                    if let Some(id) = job_ids.get(index) {
+                        if let Some(job) = self.export_queue.iter_mut().find(|j| j.id == *id) {
+                            match measured {
+                                Ok(report) => job.loudness = Some(report),
+                                Err(e) => job.loudness_error = Some(e),
+                            }
+                        }
+                    }
+                }
+                QueueMsg::AllDone => all_done = true,
             }
         }
-        if let Some(result) = done {
-            self.export = None;
+        if let Some(status) = status {
+            self.set_status(status);
+        }
+        if all_done {
+            self.queue_running = None;
+            let done = self
+                .export_queue
+                .iter()
+                .filter(|j| j.state == ves_media::JobState::Done)
+                .count();
+            self.set_status(format!("書き出しキュー終了（完了 {done} 件）"));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// Saves the current program frame as PNG (full quality,
+    /// original media) in the background.
+    fn save_frame_png(&mut self) {
+        if self.frame_png_rx.is_some() {
+            return;
+        }
+        let Some(tools) = self.tools.clone() else {
+            self.set_status("FFmpegが無いためPNGを保存できません");
+            return;
+        };
+        if self.editor.project.duration() <= 0.0 {
+            self.set_status("タイムラインにクリップがありません");
+            return;
+        }
+        let Some(out) = rfd::FileDialog::new()
+            .set_title("現在のフレームをPNG保存")
+            .add_filter("PNG", &["png"])
+            .set_file_name(format!(
+                "{}-{}.png",
+                self.editor.project.name,
+                fmt_timecode(self.playhead, self.editor.project.fps).replace(':', "-")
+            ))
+            .save_file()
+        else {
+            return;
+        };
+        let project = self.editor.project.clone();
+        let time = self.playhead;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = ves_media::export_frame_png(&tools, &project, time, &out, true)
+                .map(|()| out)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+        self.frame_png_rx = Some(rx);
+        self.set_status("フレームPNGを保存中…");
+    }
+
+    fn poll_frame_png(&mut self) {
+        let Some(rx) = &self.frame_png_rx else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            self.frame_png_rx = None;
             match result {
-                Ok(report) => {
-                    let retry_note = if report.retried_with_cpu {
-                        "（GPUエンコーダが失敗したためCPUで書き出しました）"
-                    } else {
-                        ""
-                    };
-                    self.set_status(format!(
-                        "書き出し完了: {}（エンコーダ: {}）{retry_note}",
-                        report.output_path.display(),
-                        report.encoder
-                    ));
+                Ok(path) => {
+                    self.set_status(format!("フレームPNGを保存しました: {}", path.display()))
                 }
-                Err(e) => self.set_status(e),
+                Err(e) => {
+                    self.telop_error = Some(e.clone());
+                    self.set_status(e);
+                }
             }
         }
     }
@@ -2076,7 +3491,14 @@ impl App {
             self.editor.remove_clip(track, clip)
         };
         if self
-            .report(result, if ripple { "リップル削除しました" } else { "クリップを削除しました" })
+            .report(
+                result,
+                if ripple {
+                    "リップル削除しました"
+                } else {
+                    "クリップを削除しました"
+                },
+            )
             .is_some()
         {
             self.selected_clip = None;
@@ -2234,12 +3656,7 @@ impl App {
         if self.prop_for != self.selected_clip {
             self.prop_for = self.selected_clip;
             if let Some((track, clip)) = self.selected_clip {
-                if let Some(c) = self
-                    .editor
-                    .project
-                    .track(track)
-                    .and_then(|t| t.clip(clip))
-                {
+                if let Some(c) = self.editor.project.track(track).and_then(|t| t.clip(clip)) {
                     self.prop_start = c.timeline_start;
                     self.prop_source_in = c.source_in;
                     self.prop_duration = c.duration;
@@ -2317,6 +3734,22 @@ impl App {
                         self.open_project();
                         ui.close_menu();
                     }
+                    ui.menu_button("最近使ったプロジェクト", |ui| {
+                        if self.settings.recent_projects.is_empty() {
+                            ui.label("（まだありません）");
+                        }
+                        let recent = self.settings.recent_projects.clone();
+                        for path in recent {
+                            let name = Path::new(&path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.clone());
+                            if ui.button(name).on_hover_text(&path).clicked() {
+                                self.open_project_path(PathBuf::from(&path));
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     if ui.button("保存").clicked() {
                         self.save_project(false);
                         ui.close_menu();
@@ -2405,7 +3838,10 @@ impl App {
                         Page::Audio,
                         Page::Deliver,
                     ] {
-                        if ui.selectable_label(self.page == page, page.label()).clicked() {
+                        if ui
+                            .selectable_label(self.page == page, page.label())
+                            .clicked()
+                        {
                             self.page = page;
                             ui.close_menu();
                         }
@@ -2433,25 +3869,73 @@ impl App {
                     ui.label("タイムラインズーム");
                     ui.add(egui::Slider::new(&mut self.px_per_sec, 5.0..=400.0).logarithmic(true));
                     ui.checkbox(&mut self.snap_enabled, "スナップ");
+                    ui.separator();
+                    ui.checkbox(&mut self.show_safe_margins, "セーフマージン");
+                    ui.checkbox(&mut self.show_center_cross, "中央十字ガイド");
+                    if ui
+                        .checkbox(
+                            &mut self.settings.adaptive_preview,
+                            "適応プレビュー解像度（遅延時に1/4へ）",
+                        )
+                        .changed()
+                    {
+                        self.save_settings();
+                    }
+                });
+                ui.menu_button("字幕", |ui| {
+                    if ui.button("自動字幕パネル").clicked() {
+                        self.show_subtitle_panel = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("SRTインポート…").clicked() {
+                        self.import_srt();
+                        ui.close_menu();
+                    }
+                    if ui.button("選択字幕トラックをSRTエクスポート…").clicked() {
+                        self.export_srt();
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("書き出し", |ui| {
                     if ui.button("デリバーページを開く").clicked() {
                         self.page = Page::Deliver;
                         ui.close_menu();
                     }
-                    let exporting = self.export.is_some();
-                    if ui
-                        .add_enabled(!exporting, egui::Button::new("MP4書き出し（クイック）"))
-                        .clicked()
-                    {
+                    if ui.button("MP4書き出し（クイック）").clicked() {
                         self.start_export();
                         ui.close_menu();
                     }
-                    if exporting && ui.button("書き出しをキャンセル").clicked() {
-                        self.cancel_export();
-                        ui.close_menu();
+                    if self.queue_running.is_some() {
+                        if ui.button("現在のジョブをキャンセル").clicked() {
+                            self.cancel_queue_job();
+                            ui.close_menu();
+                        }
+                        if ui.button("キュー全体をキャンセル").clicked() {
+                            self.cancel_export_queue();
+                            ui.close_menu();
+                        }
                     }
                 });
+                ui.separator();
+                let mut use_proxies = self.editor.project.use_proxies;
+                if ui
+                    .checkbox(&mut use_proxies, "プロキシ")
+                    .on_hover_text("プレビュー・スクラブでプロキシを使う（書き出しは常に原寸）")
+                    .changed()
+                {
+                    self.editor.project.use_proxies = use_proxies;
+                    self.editor.dirty = true;
+                    self.preview = PreviewCache::default();
+                    self.bump_rev();
+                    if self.playing {
+                        self.start_playback();
+                    }
+                    self.set_status(if use_proxies {
+                        "プロキシをプレビューに使います"
+                    } else {
+                        "プロキシを使わず原寸でプレビューします"
+                    });
+                }
                 ui.separator();
                 let dirty = if self.editor.dirty { " ●" } else { "" };
                 ui.label(format!(
@@ -2493,11 +3977,10 @@ impl App {
                         } else {
                             egui::Color32::from_rgb(51, 51, 51)
                         };
-                        let button = egui::Button::new(
-                            egui::RichText::new(page.label()).size(14.0),
-                        )
-                        .fill(fill)
-                        .min_size(egui::vec2(110.0, 30.0));
+                        let button =
+                            egui::Button::new(egui::RichText::new(page.label()).size(14.0))
+                                .fill(fill)
+                                .min_size(egui::vec2(110.0, 30.0));
                         if ui.add(button).clicked() {
                             self.page = page;
                         }
@@ -2514,16 +3997,44 @@ impl App {
                     ui.separator();
                 }
                 ui.label(&self.status);
+                if let Some(err) = &self.telop_error {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 80, 80),
+                        format!("テロップエラー: {err}"),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(running) = &self.export {
-                        ui.add(
-                            egui::ProgressBar::new(running.progress as f32)
-                                .desired_width(160.0)
-                                .text(format!("{:.0}%", running.progress * 100.0)),
-                        );
-                        if ui.button("キャンセル").clicked() {
-                            self.cancel_export();
+                    if self.queue_running.is_some() {
+                        if let Some(job) = self
+                            .export_queue
+                            .iter()
+                            .find(|j| j.state == ves_media::JobState::Running)
+                        {
+                            ui.add(
+                                egui::ProgressBar::new(job.progress as f32)
+                                    .desired_width(160.0)
+                                    .text(format!("書き出し {:.0}%", job.progress * 100.0)),
+                            );
                         }
+                        if ui.button("キャンセル").clicked() {
+                            self.cancel_queue_job();
+                        }
+                    } else if let Some(entry) = self
+                        .proxy_entries
+                        .iter()
+                        .find(|e| matches!(e.state, ProxyState::Running(_)))
+                    {
+                        if let ProxyState::Running(f) = entry.state {
+                            ui.add(
+                                egui::ProgressBar::new(f as f32)
+                                    .desired_width(160.0)
+                                    .text(format!("プロキシ {:.0}%", f * 100.0)),
+                            );
+                        }
+                    } else if let Some(job) = &self.sub_job {
+                        ui.label(format!("自動字幕: {}", job.phase));
+                        ui.spinner();
                     }
                     if self.editor.dirty {
                         ui.label("未保存の変更あり");
@@ -2543,6 +4054,52 @@ impl App {
             }
             ui.label("ダブルクリックでソースモニタへ。使用中の素材は削除できません。");
         });
+        ui.horizontal_wrapped(|ui| {
+            let mut use_proxies = self.editor.project.use_proxies;
+            if ui.checkbox(&mut use_proxies, "プロキシを使う").changed() {
+                self.editor.project.use_proxies = use_proxies;
+                self.editor.dirty = true;
+                self.preview = PreviewCache::default();
+                self.bump_rev();
+            }
+            ui.label("プロキシ解像度:");
+            for (height, label) in [(540_u32, "540p"), (720_u32, "720p")] {
+                if ui
+                    .selectable_label(self.settings.proxy_height == height, label)
+                    .clicked()
+                {
+                    self.settings.proxy_height = height;
+                    self.save_settings();
+                }
+            }
+            if ui
+                .checkbox(
+                    &mut self.settings.auto_proxy,
+                    "取り込み時にプロキシを自動生成",
+                )
+                .changed()
+            {
+                self.save_settings();
+            }
+            if ui.button("全映像素材のプロキシ生成").clicked() {
+                let ids: Vec<MediaId> = self
+                    .editor
+                    .project
+                    .media
+                    .iter()
+                    .filter(|m| m.kind == MediaKind::Video && m.proxy_path.is_none())
+                    .map(|m| m.id)
+                    .collect();
+                for id in ids {
+                    self.enqueue_proxy(id, false);
+                }
+            }
+            ui.label(
+                egui::RichText::new(format!("保存先: {}", self.proxy_dir().display()))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+        });
         ui.separator();
         let media_list: Vec<ves_core::Media> = self.editor.project.media.clone();
         if media_list.is_empty() {
@@ -2552,7 +4109,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.allocate_space(egui::vec2(100.0, 16.0));
             ui.add_sized(
-                egui::vec2(430.0, 16.0),
+                egui::vec2(360.0, 16.0),
                 egui::Label::new(egui::RichText::new("名前").strong()),
             );
             ui.add_sized(
@@ -2595,7 +4152,7 @@ impl App {
                         );
                     }
                     let name_resp = ui.add_sized(
-                        egui::vec2(430.0, 54.0),
+                        egui::vec2(360.0, 54.0),
                         egui::SelectableLabel::new(
                             selected,
                             format!("{}\n{}", media.display_name(), media.path),
@@ -2629,6 +4186,13 @@ impl App {
                         }),
                     );
                     ui.label(if media.has_audio { "あり" } else { "なし" });
+                    if let Some((badge, colour)) = self.proxy_badge(media) {
+                        ui.add_sized(
+                            egui::vec2(150.0, 54.0),
+                            egui::Label::new(egui::RichText::new(badge).size(11.0).color(colour)),
+                        );
+                    }
+                    self.proxy_buttons(ui, media);
                     if ui.button("ソースへ").clicked() {
                         self.load_source(media.id);
                         self.page = Page::Edit;
@@ -2668,6 +4232,15 @@ impl App {
                     ui.selectable_value(&mut self.media_grid, true, "グリッド");
                     ui.selectable_value(&mut self.media_grid, false, "リスト");
                 });
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_proxy,
+                        "取り込み時にプロキシを自動生成",
+                    )
+                    .changed()
+                {
+                    self.save_settings();
+                }
                 ui.separator();
                 let media_list: Vec<(MediaId, String, MediaKind, f64, bool)> = self
                     .editor
@@ -2710,6 +4283,14 @@ impl App {
                             self.add_media_to_timeline(id);
                         }
                     });
+                    if let Some(media) = self.editor.project.media(id).cloned() {
+                        if let Some((badge, colour)) = self.proxy_badge(&media) {
+                            ui.colored_label(colour, badge);
+                        }
+                        ui.horizontal(|ui| {
+                            self.proxy_buttons(ui, &media);
+                        });
+                    }
                 }
                 ui.separator();
                 ui.label("ダブルクリックでソースモニタに開きます。I/O点を設定して ,（挿入）/ .（上書き）で編集できます。");
@@ -2732,10 +4313,8 @@ impl App {
         if selected {
             painter.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, ACCENT));
         }
-        let thumb_rect = egui::Rect::from_min_size(
-            rect.min + egui::vec2(4.0, 4.0),
-            egui::vec2(116.0, 64.0),
-        );
+        let thumb_rect =
+            egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 4.0), egui::vec2(116.0, 64.0));
         painter.rect_filled(thumb_rect, 2.0, egui::Color32::BLACK);
         if let Some(tex) = self.thumbnails.get(&id) {
             let size = tex.size_vec2();
@@ -2775,6 +4354,36 @@ impl App {
             egui::FontId::proportional(10.0),
             TEXT_DIM,
         );
+        if let Some(media) = self.editor.project.media(id).cloned() {
+            if let Some((badge, colour)) = self.proxy_badge(&media) {
+                let short = match self.proxy_entry(id).map(|e| &e.state) {
+                    Some(ProxyState::Running(f)) => format!("P {:.0}%", f * 100.0),
+                    Some(ProxyState::Queued) => "P待ち".to_string(),
+                    Some(ProxyState::Failed(_)) => "P失敗".to_string(),
+                    _ if media.proxy_path.is_some() => "P".to_string(),
+                    _ => String::new(),
+                };
+                if !short.is_empty() {
+                    let chip = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(rect.width() - 44.0, 88.0),
+                        egui::vec2(40.0, 14.0),
+                    );
+                    painter.rect_filled(
+                        chip,
+                        3.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+                    );
+                    painter.text(
+                        chip.center(),
+                        egui::Align2::CENTER_CENTER,
+                        short,
+                        egui::FontId::proportional(10.0),
+                        colour,
+                    );
+                    let _ = badge;
+                }
+            }
+        }
         if response.clicked() {
             self.selected_media = Some(id);
         }
@@ -2819,6 +4428,11 @@ impl App {
             if resp.double_clicked() {
                 self.load_source(id);
             }
+            if let Some(media) = self.editor.project.media(id).cloned() {
+                if let Some((badge, colour)) = self.proxy_badge(&media) {
+                    ui.colored_label(colour, egui::RichText::new(badge).size(10.0));
+                }
+            }
             if ui.button("追加").clicked() {
                 self.add_media_to_timeline(id);
             }
@@ -2837,6 +4451,9 @@ impl App {
             ui.heading("ソースモニタ");
             if let Some(m) = &media {
                 ui.label(m.display_name());
+                if ves_media::proxy_active(&self.editor.project, m) {
+                    ui.colored_label(egui::Color32::from_rgb(110, 200, 130), "プロキシ使用中");
+                }
             }
         });
         let Some(media) = media else {
@@ -2875,7 +4492,10 @@ impl App {
                     let amp = peaks.get(bucket).copied().unwrap_or(0.0);
                     let x = wave.left() + i as f32;
                     painter.line_segment(
-                        [egui::pos2(x, mid - amp * half), egui::pos2(x, mid + amp * half)],
+                        [
+                            egui::pos2(x, mid - amp * half),
+                            egui::pos2(x, mid + amp * half),
+                        ],
                         egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 200, 140)),
                     );
                 }
@@ -2887,7 +4507,13 @@ impl App {
             }
         } else if let Some(tools) = self.tools.clone() {
             let ctx = ui.ctx().clone();
-            if let Some(tex) = self.preview.get(&ctx, &tools, &media, self.source_t) {
+            if let Some(tex) = self.preview.get(
+                &ctx,
+                &tools,
+                &self.editor.project.clone(),
+                &media,
+                self.source_t,
+            ) {
                 let draw = fit_rect(rect, media.width as f32, media.height as f32);
                 painter.image(
                     tex.id(),
@@ -2899,7 +4525,11 @@ impl App {
         }
         // Transport.
         ui.horizontal(|ui| {
-            let label = if self.source_playing { "停止" } else { "再生" };
+            let label = if self.source_playing {
+                "停止"
+            } else {
+                "再生"
+            };
             if ui.button(label).clicked() {
                 if self.source_playing {
                     self.source_playing = false;
@@ -2944,7 +4574,10 @@ impl App {
         let in_x = x_of(self.source_in);
         let out_x = x_of(self.source_out);
         painter.rect_filled(
-            egui::Rect::from_min_max(egui::pos2(in_x, bar.top() + 3.0), egui::pos2(out_x, bar.bottom() - 3.0)),
+            egui::Rect::from_min_max(
+                egui::pos2(in_x, bar.top() + 3.0),
+                egui::pos2(out_x, bar.bottom() - 3.0),
+            ),
             2.0,
             ACCENT.gamma_multiply(0.55),
         );
@@ -2996,10 +4629,10 @@ impl App {
     fn program_monitor(&mut self, ui: &mut egui::Ui, height: f32, direct: bool) {
         let duration = self.editor.project.duration();
         let fps = self.editor.project.fps;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("プログラムモニタ");
             ui.separator();
-            if ui.button("先頭へ").clicked() {
+            if ui.button("先頭").clicked() {
                 self.seek_to(0.0);
             }
             if ui.button("逆再生 J").clicked() {
@@ -3026,7 +4659,7 @@ impl App {
             if ui.button(ff_label).clicked() {
                 self.shuttle_forward();
             }
-            if ui.button("末尾へ").clicked() {
+            if ui.button("末尾").clicked() {
                 self.seek_to(duration);
             }
             ui.separator();
@@ -3039,7 +4672,8 @@ impl App {
                 .monospace()
                 .size(15.0),
             );
-            ui.separator();
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.label("解像度:");
             egui::ComboBox::from_id_salt("preview_scale")
                 .selected_text(self.preview_scale.label())
@@ -3053,6 +4687,7 @@ impl App {
                             .selectable_value(&mut self.preview_scale, scale, scale.label())
                             .clicked()
                         {
+                            self.adaptive_triggered = false;
                             self.bump_rev();
                             if self.playing {
                                 self.start_playback();
@@ -3060,6 +4695,29 @@ impl App {
                         }
                     }
                 });
+            if self.adaptive_triggered {
+                ui.colored_label(egui::Color32::from_rgb(230, 170, 60), "適応で1/4");
+            }
+            let proxy_in_use =
+                ves_core::visible_video_clips_at(&self.editor.project, self.playhead)
+                    .iter()
+                    .any(|(_, clip)| {
+                        clip.media_id()
+                            .and_then(|id| self.editor.project.media(id))
+                            .map(|m| ves_media::proxy_active(&self.editor.project, m))
+                            .unwrap_or(false)
+                    });
+            if proxy_in_use {
+                ui.colored_label(egui::Color32::from_rgb(110, 200, 130), "プロキシ使用中");
+            }
+            ui.toggle_value(&mut self.show_safe_margins, "セーフ");
+            ui.toggle_value(&mut self.show_center_cross, "中央十字");
+            if ui
+                .add_enabled(self.frame_png_rx.is_none(), egui::Button::new("PNG保存"))
+                .clicked()
+            {
+                self.save_frame_png();
+            }
         });
 
         let (rect, _) = ui.allocate_exact_size(
@@ -3086,7 +4744,15 @@ impl App {
                     egui::Color32::WHITE,
                 );
             }
-        } else if self.still_valid() {
+        } else if self.still_valid()
+            || (self.still_tex.is_some()
+                && (self.still_t - self.playhead).abs() < 1e-9
+                && self.monitor_drag.is_none())
+        {
+            // Keep the previous frame while a telop/slider edit
+            // settles or the new still renders (no flicker to the
+            // single-shot approximation). Scrubbing to a different
+            // time still uses the single-shot path below.
             if let Some(tex) = &self.still_tex {
                 painter.image(
                     tex.id(),
@@ -3099,8 +4765,70 @@ impl App {
             self.draw_single_shot_composite(ui, &painter, project_rect, scale);
         }
 
+        self.draw_monitor_guides(&painter, project_rect);
         if direct {
             self.monitor_overlay(ui, project_rect, scale);
+        }
+        // Centre snap guide lines while dragging (above overlay).
+        let snap_colour = egui::Color32::from_rgb(255, 210, 60);
+        if self.monitor_snap_guide.0 {
+            painter.line_segment(
+                [
+                    egui::pos2(project_rect.center().x, project_rect.top()),
+                    egui::pos2(project_rect.center().x, project_rect.bottom()),
+                ],
+                egui::Stroke::new(1.5, snap_colour),
+            );
+        }
+        if self.monitor_snap_guide.1 {
+            painter.line_segment(
+                [
+                    egui::pos2(project_rect.left(), project_rect.center().y),
+                    egui::pos2(project_rect.right(), project_rect.center().y),
+                ],
+                egui::Stroke::new(1.5, snap_colour),
+            );
+        }
+    }
+
+    fn draw_monitor_guides(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let guide = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130);
+        if self.show_safe_margins {
+            // Action safe 93%, title safe 90% of the canvas.
+            for (i, (frac, label)) in [(0.93_f32, "アクションセーフ"), (0.90_f32, "タイトルセーフ")]
+                .iter()
+                .enumerate()
+            {
+                let inset = egui::vec2(
+                    rect.width() * (1.0 - frac) / 2.0,
+                    rect.height() * (1.0 - frac) / 2.0,
+                );
+                let safe = egui::Rect::from_min_max(rect.min + inset, rect.max - inset);
+                painter.rect_stroke(safe, 0.0, egui::Stroke::new(1.0, guide));
+                painter.text(
+                    safe.min + egui::vec2(4.0, 2.0 + i as f32 * 13.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(10.0),
+                    guide,
+                );
+            }
+        }
+        if self.show_center_cross {
+            painter.line_segment(
+                [
+                    egui::pos2(rect.center().x, rect.top()),
+                    egui::pos2(rect.center().x, rect.bottom()),
+                ],
+                egui::Stroke::new(1.0, guide),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left(), rect.center().y),
+                    egui::pos2(rect.right(), rect.center().y),
+                ],
+                egui::Stroke::new(1.0, guide),
+            );
         }
     }
 
@@ -3155,7 +4883,10 @@ impl App {
                         continue;
                     };
                     let source_time = clip.source_time_at(self.playhead);
-                    if let Some(tex) = self.preview.get(&ctx, &tools, &media, source_time) {
+                    if let Some(tex) = self
+                        .preview
+                        .get(&ctx, &tools, &project, &media, source_time)
+                    {
                         let corners = rotated_corners(centre, size, rot);
                         let alpha = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
                         let color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
@@ -3231,7 +4962,8 @@ impl App {
             }
             // Rotation handle above the top edge.
             let top_mid = rotate_point(centre, centre + egui::vec2(0.0, -size.y / 2.0), *rot);
-            let rot_handle = rotate_point(centre, centre + egui::vec2(0.0, -size.y / 2.0 - 26.0), *rot);
+            let rot_handle =
+                rotate_point(centre, centre + egui::vec2(0.0, -size.y / 2.0 - 26.0), *rot);
             painter.line_segment([top_mid, rot_handle], egui::Stroke::new(1.0, ACCENT));
             painter.circle_filled(rot_handle, 6.0, egui::Color32::WHITE);
             painter.circle_stroke(rot_handle, 6.0, egui::Stroke::new(1.0, ACCENT));
@@ -3263,8 +4995,7 @@ impl App {
                             was_playing: self.playing,
                         });
                         started = true;
-                    } else if let Some(corner) =
-                        corners.iter().find(|c| pos.distance(**c) <= 10.0)
+                    } else if let Some(corner) = corners.iter().find(|c| pos.distance(**c) <= 10.0)
                     {
                         self.snapshot_clip(clip.id);
                         self.monitor_drag = Some(MonitorDrag {
@@ -3347,8 +5078,23 @@ impl App {
                     MonitorMode::Move => {
                         let dx = (pos.x - drag.start_pointer.x) as f64 / scale as f64;
                         let dy = (pos.y - drag.start_pointer.y) as f64 / scale as f64;
-                        self.live_set_prop(clip_id, KeyframeProp::PosX, orig.x + dx);
-                        self.live_set_prop(clip_id, KeyframeProp::PosY, orig.y + dy);
+                        // Snap the clip centre to the canvas centre
+                        // (transform 0,0) within ~8 screen px, with
+                        // a guide line while snapped.
+                        let threshold = 8.0 / scale.max(0.01) as f64;
+                        let mut new_x = orig.x + dx;
+                        let mut new_y = orig.y + dy;
+                        let snap_x = new_x.abs() <= threshold;
+                        let snap_y = new_y.abs() <= threshold;
+                        if snap_x {
+                            new_x = 0.0;
+                        }
+                        if snap_y {
+                            new_y = 0.0;
+                        }
+                        self.monitor_snap_guide = (snap_x, snap_y);
+                        self.live_set_prop(clip_id, KeyframeProp::PosX, new_x);
+                        self.live_set_prop(clip_id, KeyframeProp::PosY, new_y);
                     }
                     MonitorMode::Scale => {
                         let d0 = drag.start_pointer.distance(drag.centre_screen).max(1.0);
@@ -3371,6 +5117,7 @@ impl App {
         }
 
         if response.drag_stopped() {
+            self.monitor_snap_guide = (false, false);
             if let Some(drag) = self.monitor_drag.take() {
                 self.commit_snapshot();
                 if drag.was_playing {
@@ -3398,21 +5145,14 @@ impl App {
                 2.0,
                 egui::Color32::from_rgba_unmultiplied(0, 0, 0, 170),
             );
-            painter.text(
-                text_rect.min,
-                egui::Align2::LEFT_TOP,
-                hint,
-                font,
-                TEXT,
-            );
+            painter.text(text_rect.min, egui::Align2::LEFT_TOP, hint, font, TEXT);
         }
     }
 
     // ---------- UI: effect controls ----------
 
     fn stopwatch_button(ui: &mut egui::Ui, on: bool) -> bool {
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
         let painter = ui.painter_at(rect);
         let colour = if on { ACCENT } else { TEXT_DIM };
         let centre = rect.center() + egui::vec2(0.0, 1.0);
@@ -3515,19 +5255,15 @@ impl App {
             if ui.button("追加").clicked() {
                 let rel = (self.playhead - clip.timeline_start).clamp(0.0, clip.duration);
                 let v = eval_prop(clip, prop, rel);
-                let r = self.editor.set_keyframe(clip.id, prop, rel, v, Interp::Linear);
+                let r = self
+                    .editor
+                    .set_keyframe(clip.id, prop, rel, v, Interp::Linear);
                 if self.report(r, "キーフレームを追加しました").is_some() {
                     self.selected_kf = Some((prop, rel));
                 }
             }
-            let has_sel = self
-                .selected_kf
-                .map(|(p, _)| p == prop)
-                .unwrap_or(false);
-            if ui
-                .add_enabled(has_sel, egui::Button::new("削除"))
-                .clicked()
-            {
+            let has_sel = self.selected_kf.map(|(p, _)| p == prop).unwrap_or(false);
+            if ui.add_enabled(has_sel, egui::Button::new("削除")).clicked() {
                 if let Some((_, t)) = self.selected_kf {
                     let r = self.editor.remove_keyframe(clip.id, prop, t);
                     if self.report(r, "キーフレームを削除しました").is_some() {
@@ -3628,7 +5364,11 @@ impl App {
                 .unwrap_or(false);
             painter.add(egui::Shape::convex_polygon(
                 diamond,
-                if selected { ACCENT } else { egui::Color32::WHITE },
+                if selected {
+                    ACCENT
+                } else {
+                    egui::Color32::WHITE
+                },
                 egui::Stroke::new(1.0, ACCENT),
             ));
         }
@@ -3670,7 +5410,8 @@ impl App {
                 (response.interact_pointer_pos(), self.kf_drag.as_ref())
             {
                 if drag.clip == clip.id {
-                    let new_t = (((pos.x - rect.left() - 7.0) / (rect.width() - 14.0)) as f64 * dur)
+                    let new_t = (((pos.x - rect.left() - 7.0) / (rect.width() - 14.0)) as f64
+                        * dur)
                         .clamp(0.0, dur);
                     let cur_t = drag.current_t;
                     if (new_t - cur_t).abs() > 1e-9 {
@@ -3742,24 +5483,80 @@ impl App {
     fn effects_section(&mut self, ui: &mut egui::Ui, clip: &Clip, colour_only: bool) {
         let id = clip.id;
         ui.heading("エフェクト");
-        self.fx_slider(ui, id, "明るさ", -1.0..=1.0, |e| e.brightness, |e, v| e.brightness = v);
-        self.fx_slider(ui, id, "コントラスト", 0.0..=2.0, |e| e.contrast, |e, v| e.contrast = v);
-        self.fx_slider(ui, id, "彩度", 0.0..=3.0, |e| e.saturation, |e, v| e.saturation = v);
-        self.fx_slider(ui, id, "色温度", -2000.0..=2000.0, |e| e.temperature, |e, v| e.temperature = v);
-        self.fx_slider(ui, id, "ティント", -100.0..=100.0, |e| e.tint, |e, v| e.tint = v);
+        self.fx_slider(
+            ui,
+            id,
+            "明るさ",
+            -1.0..=1.0,
+            |e| e.brightness,
+            |e, v| e.brightness = v,
+        );
+        self.fx_slider(
+            ui,
+            id,
+            "コントラスト",
+            0.0..=2.0,
+            |e| e.contrast,
+            |e, v| e.contrast = v,
+        );
+        self.fx_slider(
+            ui,
+            id,
+            "彩度",
+            0.0..=3.0,
+            |e| e.saturation,
+            |e, v| e.saturation = v,
+        );
+        self.fx_slider(
+            ui,
+            id,
+            "色温度",
+            -2000.0..=2000.0,
+            |e| e.temperature,
+            |e, v| e.temperature = v,
+        );
+        self.fx_slider(
+            ui,
+            id,
+            "ティント",
+            -100.0..=100.0,
+            |e| e.tint,
+            |e, v| e.tint = v,
+        );
         if colour_only {
             ui.separator();
             ui.label("リフト（シャドウ）");
             for (i, name) in ["R", "G", "B"].iter().enumerate() {
-                self.fx_slider(ui, id, &format!("リフト{name}"), -1.0..=1.0, move |e| e.lift[i], move |e, v| e.lift[i] = v);
+                self.fx_slider(
+                    ui,
+                    id,
+                    &format!("リフト{name}"),
+                    -1.0..=1.0,
+                    move |e| e.lift[i],
+                    move |e, v| e.lift[i] = v,
+                );
             }
             ui.label("ガンマ（ミッドトーン）");
             for (i, name) in ["R", "G", "B"].iter().enumerate() {
-                self.fx_slider(ui, id, &format!("ガンマ{name}"), -1.0..=1.0, move |e| e.gamma[i], move |e, v| e.gamma[i] = v);
+                self.fx_slider(
+                    ui,
+                    id,
+                    &format!("ガンマ{name}"),
+                    -1.0..=1.0,
+                    move |e| e.gamma[i],
+                    move |e, v| e.gamma[i] = v,
+                );
             }
             ui.label("ゲイン（ハイライト）");
             for (i, name) in ["R", "G", "B"].iter().enumerate() {
-                self.fx_slider(ui, id, &format!("ゲイン{name}"), -1.0..=1.0, move |e| e.gain[i], move |e, v| e.gain[i] = v);
+                self.fx_slider(
+                    ui,
+                    id,
+                    &format!("ゲイン{name}"),
+                    -1.0..=1.0,
+                    move |e| e.gain[i],
+                    move |e, v| e.gain[i] = v,
+                );
             }
             if ui.button("カラーをリセット").clicked() {
                 self.snapshot_clip(id);
@@ -3779,7 +5576,14 @@ impl App {
             return;
         }
         self.fx_slider(ui, id, "ぼかし", 0.0..=50.0, |e| e.blur, |e, v| e.blur = v);
-        self.fx_slider(ui, id, "シャープ", 0.0..=3.0, |e| e.sharpen, |e, v| e.sharpen = v);
+        self.fx_slider(
+            ui,
+            id,
+            "シャープ",
+            0.0..=3.0,
+            |e| e.sharpen,
+            |e, v| e.sharpen = v,
+        );
         ui.horizontal(|ui| {
             let mut fh = clip.effects.flip_h;
             let mut fv = clip.effects.flip_v;
@@ -3801,18 +5605,30 @@ impl App {
         ui.label("クロップ（px）");
         ui.horizontal(|ui| {
             for (label, get, set) in [
-                ("左", (|e: &Effects| e.crop.left) as fn(&Effects) -> f64, (|e: &mut Effects, v: f64| e.crop.left = v) as fn(&mut Effects, f64)),
-                ("上", (|e: &Effects| e.crop.top) as fn(&Effects) -> f64, (|e: &mut Effects, v: f64| e.crop.top = v) as fn(&mut Effects, f64)),
-                ("右", (|e: &Effects| e.crop.right) as fn(&Effects) -> f64, (|e: &mut Effects, v: f64| e.crop.right = v) as fn(&mut Effects, f64)),
-                ("下", (|e: &Effects| e.crop.bottom) as fn(&Effects) -> f64, (|e: &mut Effects, v: f64| e.crop.bottom = v) as fn(&mut Effects, f64)),
+                (
+                    "左",
+                    (|e: &Effects| e.crop.left) as fn(&Effects) -> f64,
+                    (|e: &mut Effects, v: f64| e.crop.left = v) as fn(&mut Effects, f64),
+                ),
+                (
+                    "上",
+                    (|e: &Effects| e.crop.top) as fn(&Effects) -> f64,
+                    (|e: &mut Effects, v: f64| e.crop.top = v) as fn(&mut Effects, f64),
+                ),
+                (
+                    "右",
+                    (|e: &Effects| e.crop.right) as fn(&Effects) -> f64,
+                    (|e: &mut Effects, v: f64| e.crop.right = v) as fn(&mut Effects, f64),
+                ),
+                (
+                    "下",
+                    (|e: &Effects| e.crop.bottom) as fn(&Effects) -> f64,
+                    (|e: &mut Effects, v: f64| e.crop.bottom = v) as fn(&mut Effects, f64),
+                ),
             ] {
                 ui.label(label);
                 let mut v = get(&clip.effects);
-                let resp = ui.add(
-                    egui::DragValue::new(&mut v)
-                        .speed(1.0)
-                        .range(0.0..=4000.0),
-                );
+                let resp = ui.add(egui::DragValue::new(&mut v).speed(1.0).range(0.0..=4000.0));
                 if resp.changed() {
                     let mut fx = self
                         .editor
@@ -3901,6 +5717,27 @@ impl App {
             return;
         };
         ui.heading("テロップ");
+        // Resolved font (small) + last rendering error, so a font
+        // problem is visible where the telop is edited.
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("フォント: {}", self.font_path_label))
+                    .size(10.0)
+                    .color(TEXT_DIM),
+            );
+            if ui.small_button("再確認").clicked() {
+                self.font_path_label = match ves_media::resolved_font_path() {
+                    Ok(path) => path.display().to_string(),
+                    Err(e) => e.to_string(),
+                };
+            }
+        });
+        if let Some(err) = &self.telop_error {
+            ui.colored_label(
+                egui::Color32::from_rgb(220, 80, 80),
+                format!("テロップエラー: {err}（直前の表示を維持しています）"),
+            );
+        }
         if self.text_buf_for != Some(clip.id) {
             self.text_buf = props.text.clone();
             self.text_buf_for = Some(clip.id);
@@ -3913,11 +5750,40 @@ impl App {
         if resp.changed() {
             let mut p = props.clone();
             p.text = self.text_buf.clone();
+            // Debounced: preview restarts ~400ms after typing stops.
             self.live_set_text(clip.id, p);
         }
         if resp.lost_focus() {
             self.commit_snapshot();
         }
+        // Style presets (one click, keeps the text).
+        ui.label("プリセット:");
+        ui.horizontal_wrapped(|ui| {
+            let scale = self.editor.project.height as f64 / 1080.0;
+            for (name, mut template) in ves_core::text_presets() {
+                if ui.button(name).clicked() {
+                    template.font_size *= scale;
+                    self.apply_text_preset(clip.id, template, None, name);
+                }
+            }
+            if ui.button("字幕風（下部中央・半透明背景）").clicked() {
+                let (template, transform) = ves_core::default_subtitle_style(&self.editor.project);
+                self.apply_text_preset(
+                    clip.id,
+                    template,
+                    Some(transform),
+                    "字幕風（下部中央・半透明背景）",
+                );
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("フェードイン 0.3秒").clicked() {
+                self.apply_opacity_fade(clip.id, true);
+            }
+            if ui.button("フェードアウト 0.3秒").clicked() {
+                self.apply_opacity_fade(clip.id, false);
+            }
+        });
         let mut font_size = props.font_size;
         let r = ui.add(egui::Slider::new(&mut font_size, 8.0..=300.0).text("フォントサイズ"));
         if r.changed() {
@@ -4016,9 +5882,8 @@ impl App {
                 .map(|(l, r)| 2.0 * l.duration.min(r.duration))
                 .unwrap_or(2.0);
             let mut dur = tr.duration;
-            let resp = ui.add(
-                egui::Slider::new(&mut dur, 0.1..=max_dur.max(0.2)).text("長さ（秒）"),
-            );
+            let resp =
+                ui.add(egui::Slider::new(&mut dur, 0.1..=max_dur.max(0.2)).text("長さ（秒）"));
             if resp.changed() {
                 if self.trans_snapshot.is_none() {
                     self.trans_snapshot = Some(tr.clone());
@@ -4060,7 +5925,10 @@ impl App {
         if let Some((track, cut)) = self.selected_cut {
             ui.heading("カット点");
             ui.label(format!("カット点: {}", fmt_time(cut)));
-            if ui.button("トランジション追加（ディゾルブ 0.5秒）").clicked() {
+            if ui
+                .button("トランジション追加（ディゾルブ 0.5秒）")
+                .clicked()
+            {
                 let r = self
                     .editor
                     .add_transition(track, cut, 0.5, TransitionKind::Dissolve);
@@ -4080,7 +5948,10 @@ impl App {
             return;
         };
         ui.heading("マーカー");
-        ui.label(format!("位置: {}", fmt_timecode(marker.t, self.editor.project.fps)));
+        ui.label(format!(
+            "位置: {}",
+            fmt_timecode(marker.t, self.editor.project.fps)
+        ));
         if self.marker_buf_for != Some(idx) {
             self.marker_name_buf = marker.name.clone();
             self.marker_buf_for = Some(idx);
@@ -4137,6 +6008,12 @@ impl App {
                             };
                             ui.label(format!("クリップ: {clip_name}"));
                             ui.separator();
+                            if clip.is_text() {
+                                // Telop editing first: it is the
+                                // most-touched section for text clips.
+                                self.text_section(ui, &clip);
+                                ui.separator();
+                            }
                             ui.label("トランスフォーム");
                             self.prop_row(ui, &clip, KeyframeProp::PosX, -4000.0..=4000.0, 1.0, false);
                             self.prop_row(ui, &clip, KeyframeProp::PosY, -4000.0..=4000.0, 1.0, false);
@@ -4147,10 +6024,6 @@ impl App {
                             ui.separator();
                             self.kf_strip(ui, &clip);
                             ui.separator();
-                            if clip.is_text() {
-                                self.text_section(ui, &clip);
-                                ui.separator();
-                            }
                             self.effects_section(ui, &clip, false);
                             ui.separator();
                             ui.label("クリップ基本情報");
@@ -4214,6 +6087,19 @@ impl App {
                     ui.separator();
                     self.marker_section(ui);
                     ui.separator();
+                    ui.heading("字幕");
+                    if ui.button("自動字幕パネルを開く").clicked() {
+                        self.show_subtitle_panel = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("SRTインポート…").clicked() {
+                            self.import_srt();
+                        }
+                        if ui.button("SRTエクスポート…").clicked() {
+                            self.export_srt();
+                        }
+                    });
+                    ui.separator();
                     ui.heading("プロジェクト情報");
                     ui.label(format!(
                         "解像度: {}x{}\nfps: {}\n長さ: {}",
@@ -4260,7 +6146,12 @@ impl App {
             }
         }
         // Histogram image 256x128.
-        let max_hist = hist.iter().flat_map(|c| c.iter()).copied().max().unwrap_or(1) as f32;
+        let max_hist = hist
+            .iter()
+            .flat_map(|c| c.iter())
+            .copied()
+            .max()
+            .unwrap_or(1) as f32;
         let mut hist_img = egui::ColorImage::new([256, 128], egui::Color32::from_rgb(18, 18, 18));
         for x in 0..256 {
             for ch in 0..3 {
@@ -4342,34 +6233,34 @@ impl App {
             .default_width(300.0)
             .show(ctx, |ui| {
                 ui.heading("カラー調整");
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    match self.selected_clip_ref() {
-                        Some((_, clip)) => {
-                            let name = if clip.is_text() {
-                                "テロップ".to_string()
+                egui::ScrollArea::vertical().show(ui, |ui| match self.selected_clip_ref() {
+                    Some((_, clip)) => {
+                        let name = if clip.is_text() {
+                            "テロップ".to_string()
+                        } else {
+                            clip.media_id()
+                                .and_then(|id| self.editor.project.media(id))
+                                .map(|m| m.display_name().to_string())
+                                .unwrap_or_default()
+                        };
+                        ui.label(format!("対象クリップ: {name}"));
+                        ui.label(
+                            "スライダは即時プレビューされ、離すと1回分のUndoとして確定します。",
+                        );
+                        ui.separator();
+                        self.effects_section(ui, &clip, true);
+                    }
+                    None => {
+                        ui.label("カラー調整するクリップが選択されていません。");
+                        if ui.button("再生ヘッドのクリップを選択").clicked() {
+                            if let Some((track, clip)) =
+                                ves_core::top_video_clip_at(&self.editor.project, self.playhead)
+                            {
+                                self.selected_clip = Some((track.id, clip.id));
+                                self.selected_track = Some(track.id);
+                                self.prop_for = None;
                             } else {
-                                clip.media_id()
-                                    .and_then(|id| self.editor.project.media(id))
-                                    .map(|m| m.display_name().to_string())
-                                    .unwrap_or_default()
-                            };
-                            ui.label(format!("対象クリップ: {name}"));
-                            ui.label("スライダは即時プレビューされ、離すと1回分のUndoとして確定します。");
-                            ui.separator();
-                            self.effects_section(ui, &clip, true);
-                        }
-                        None => {
-                            ui.label("カラー調整するクリップが選択されていません。");
-                            if ui.button("再生ヘッドのクリップを選択").clicked() {
-                                if let Some((track, clip)) =
-                                    ves_core::top_video_clip_at(&self.editor.project, self.playhead)
-                                {
-                                    self.selected_clip = Some((track.id, clip.id));
-                                    self.selected_track = Some(track.id);
-                                    self.prop_for = None;
-                                } else {
-                                    self.set_status("再生ヘッド位置に映像クリップがありません");
-                                }
+                                self.set_status("再生ヘッド位置に映像クリップがありません");
                             }
                         }
                     }
@@ -4402,8 +6293,7 @@ impl App {
     }
 
     fn draw_meter(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(18, 18, 18));
         painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, BORDER));
@@ -4479,8 +6369,8 @@ impl App {
                             TrackKind::Audio => CLIP_AUDIO,
                         };
                         ui.horizontal(|ui| {
-                            let (r, _) =
-                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            let (r, _) = ui
+                                .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                             ui.painter_at(r).rect_filled(r, 2.0, chip);
                             ui.label(egui::RichText::new(&track.name).strong());
                         });
@@ -4518,7 +6408,8 @@ impl App {
                         ui.label(format!("×{vol:.2} ({db})"));
                         // Pan.
                         let mut pan = track.pan;
-                        let resp = ui.add(egui::Slider::new(&mut pan, -1.0..=1.0).show_value(false));
+                        let resp =
+                            ui.add(egui::Slider::new(&mut pan, -1.0..=1.0).show_value(false));
                         if resp.changed() {
                             if self.track_audio_snapshot.is_none() {
                                 self.track_audio_snapshot = Some((
@@ -4642,26 +6533,18 @@ impl App {
     }
 
     fn apply_deliver_preset(&mut self, preset: DeliverPreset) {
+        // Selection only: the preset resolution is applied to each
+        // queued job's project snapshot, not to the project itself,
+        // so e.g. 1080p and vertical jobs can queue together.
         self.deliver_preset = preset;
         self.deliver_encoder = preset.encoder().map(|e| e.to_string());
-        if let Some((w, h)) = preset.resolution() {
-            if self.editor.project.width != w || self.editor.project.height != h {
-                let fps = self.editor.project.fps;
-                let r = self.editor.set_project_settings(w, h, fps);
-                if self.report(r, "").is_some() {
-                    self.set_status(format!(
-                        "プリセット適用: プロジェクト解像度を {w}x{h} に変更しました（Undoで戻せます。クリップの絶対位置は維持されます）"
-                    ));
-                }
-            }
-        }
     }
 
     fn deliver_page(&mut self, ui: &mut egui::Ui) {
         self.ensure_encoders();
         ui.heading("デリバー（書き出し）");
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label("プリセットを選ぶと、プロジェクト解像度がそのプリセットに変更されます（Undoで戻せます。クリップの絶対位置（ピクセル）は維持されます）。縦動画プリセットも同様に解像度を変更したまま書き出します。");
+            ui.label("プリセットと出力先を選んで「キューに追加」すると、ジョブが順番に書き出されます（例: YouTube 1080p と縦動画を同時に出せます）。プリセット解像度はジョブ側にだけ適用され、プロジェクト解像度は変更されません。書き出しは常に原寸素材（プロキシ不使用）です。");
             ui.horizontal_wrapped(|ui| {
                 for preset in [
                     DeliverPreset::Youtube1080,
@@ -4694,7 +6577,6 @@ impl App {
                 self.editor.project.fps,
                 fmt_timecode(self.editor.project.duration(), self.editor.project.fps)
             ));
-            // Encoder info.
             match &self.encoders_cache {
                 Some(Ok(list)) => {
                     let set: std::collections::HashSet<String> = list.iter().cloned().collect();
@@ -4746,6 +6628,10 @@ impl App {
                 "音声ビットレート: {}kbps（プリセット）",
                 self.deliver_preset.audio_kbps()
             ));
+            ui.checkbox(
+                &mut self.deliver_loudnorm,
+                "YouTube向け音量（-14 LUFS）にそろえる（完了後に実測値を表示）",
+            );
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("出力先:");
@@ -4765,14 +6651,7 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
-                let exporting = self.export.is_some();
-                if ui
-                    .add_enabled(!exporting, egui::Button::new("書き出し開始"))
-                    .clicked()
-                {
-                    // Make sure the preset resolution is in effect.
-                    let preset = self.deliver_preset;
-                    self.apply_deliver_preset(preset);
+                if ui.button("キューに追加").clicked() {
                     let out = match self.deliver_out.clone() {
                         Some(p) => Some(p),
                         None => rfd::FileDialog::new()
@@ -4783,24 +6662,117 @@ impl App {
                     };
                     if let Some(out) = out {
                         self.deliver_out = Some(out.clone());
-                        let options = ves_media::ExportOptions {
-                            encoder: self.deliver_encoder.clone(),
-                            audio_bitrate_kbps: self.deliver_preset.audio_kbps(),
-                            cancel: Some(Arc::new(AtomicBool::new(false))),
-                        };
-                        self.start_export_with(out, options);
+                        let preset = self.deliver_preset;
+                        let loudnorm = self.deliver_loudnorm;
+                        self.enqueue_export_job(preset, out, loudnorm);
+                        self.set_status("書き出しキューに追加しました");
                     }
                 }
-                if exporting && ui.button("キャンセル").clicked() {
-                    self.cancel_export();
+                let pending = self
+                    .export_queue
+                    .iter()
+                    .filter(|j| j.state == ves_media::JobState::Pending)
+                    .count();
+                if ui
+                    .add_enabled(
+                        self.queue_running.is_none() && pending > 0,
+                        egui::Button::new(format!("キューを実行（待機 {pending} 件）")),
+                    )
+                    .clicked()
+                {
+                    self.start_export_queue();
+                }
+                if self.queue_running.is_some() {
+                    if ui.button("現在のジョブをキャンセル").clicked() {
+                        self.cancel_queue_job();
+                    }
+                    if ui.button("キュー全体をキャンセル").clicked() {
+                        self.cancel_export_queue();
+                    }
+                }
+                if ui.button("完了・失敗したジョブを消去").clicked() {
+                    self.export_queue.retain(|j| {
+                        matches!(
+                            j.state,
+                            ves_media::JobState::Pending | ves_media::JobState::Running
+                        )
+                    });
                 }
             });
-            if let Some(running) = &self.export {
-                ui.add(
-                    egui::ProgressBar::new(running.progress as f32)
-                        .desired_width(420.0)
-                        .text(format!("書き出し中 {:.0}%", running.progress * 100.0)),
-                );
+            ui.separator();
+            ui.heading("書き出しキュー");
+            if self.export_queue.is_empty() {
+                ui.label("キューは空です。プリセットと出力先を選んで「キューに追加」してください。");
+            }
+            // Collect row actions first (buttons mutate the queue).
+            let mut remove_id: Option<u64> = None;
+            let mut cancel_current = false;
+            for job in &self.export_queue {
+                ui.horizontal(|ui| {
+                    let (state_label, colour) = match &job.state {
+                        ves_media::JobState::Pending => ("待機中", TEXT_DIM),
+                        ves_media::JobState::Running => ("書き出し中", ACCENT),
+                        ves_media::JobState::Done => {
+                            ("完了", egui::Color32::from_rgb(110, 200, 130))
+                        }
+                        ves_media::JobState::Failed(_) => {
+                            ("失敗", egui::Color32::from_rgb(220, 80, 80))
+                        }
+                        ves_media::JobState::Cancelled => ("キャンセル", TEXT_DIM),
+                    };
+                    ui.colored_label(colour, state_label);
+                    ui.label(egui::RichText::new(&job.label).strong());
+                    ui.label(
+                        egui::RichText::new(job.out_path.display().to_string())
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                    if job.state == ves_media::JobState::Running {
+                        ui.add(
+                            egui::ProgressBar::new(job.progress as f32)
+                                .desired_width(180.0)
+                                .text(format!("{:.0}%", job.progress * 100.0)),
+                        );
+                        if ui.button("キャンセル").clicked() {
+                            cancel_current = true;
+                        }
+                    } else if ui.button("削除").clicked() {
+                        remove_id = Some(job.id);
+                    }
+                });
+                if let Some(encoder) = &job.encoder {
+                    ui.label(
+                        egui::RichText::new(format!("　エンコーダ: {encoder}"))
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                }
+                if let Some(loudness) = &job.loudness {
+                    ui.label(format!(
+                        "　実測ラウドネス: {:.1} LUFS / トゥルーピーク {:.1} dBTP / LRA {:.1} LU",
+                        loudness.integrated_lufs,
+                        loudness.true_peak_dbtp,
+                        loudness.loudness_range_lu
+                    ));
+                }
+                if let Some(e) = &job.loudness_error {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 60),
+                        format!("　ラウドネス測定失敗: {e}"),
+                    );
+                }
+                if let ves_media::JobState::Failed(e) = &job.state {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 80, 80),
+                        format!("　{e}"),
+                    );
+                }
+            }
+            if cancel_current {
+                self.cancel_queue_job();
+            }
+            if let Some(id) = remove_id {
+                self.export_queue.retain(|j| j.id != id);
             }
             ui.separator();
             ui.heading("プロジェクト設定");
@@ -4832,7 +6804,10 @@ impl App {
             ui.label("fps:");
             for fps in FPS_PRESETS {
                 if ui
-                    .selectable_label((self.editor.project.fps - fps).abs() < 1e-9, format!("{fps:.0}"))
+                    .selectable_label(
+                        (self.editor.project.fps - fps).abs() < 1e-9,
+                        format!("{fps:.0}"),
+                    )
                     .clicked()
                 {
                     let (w, h) = (self.editor.project.width, self.editor.project.height);
@@ -4878,7 +6853,11 @@ impl App {
                     for fps in FPS_PRESETS {
                         ui.selectable_value(&mut self.set_fps, fps, format!("{fps:.0}"));
                     }
-                    ui.add(egui::DragValue::new(&mut self.set_fps).speed(0.1).range(1.0..=120.0));
+                    ui.add(
+                        egui::DragValue::new(&mut self.set_fps)
+                            .speed(0.1)
+                            .range(1.0..=120.0),
+                    );
                 });
                 if ui.button("適用").clicked() {
                     let (w, h, fps) = (self.set_w, self.set_h, self.set_fps);
@@ -5056,7 +7035,9 @@ impl App {
                 .and_then(|id| self.editor.project.track(id))
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| "—".to_string());
-            ui.label(format!("対象: 映像 {tv} / 音声 {ta}（ヘッダクリックで変更）"));
+            ui.label(format!(
+                "対象: 映像 {tv} / 音声 {ta}（ヘッダクリックで変更）"
+            ));
         });
 
         let rows = self.display_tracks();
@@ -5070,7 +7051,8 @@ impl App {
             egui::vec2(avail.x, avail.y.max(120.0)),
             egui::Sense::hover(),
         );
-        let toolbar_rect = egui::Rect::from_min_size(area.min, egui::vec2(TOOLBAR_WIDTH, area.height()));
+        let toolbar_rect =
+            egui::Rect::from_min_size(area.min, egui::vec2(TOOLBAR_WIDTH, area.height()));
         let header_rect = egui::Rect::from_min_size(
             area.min + egui::vec2(TOOLBAR_WIDTH, 0.0),
             egui::vec2(HEADER_WIDTH, area.height()),
@@ -5090,8 +7072,8 @@ impl App {
         if self.playing {
             let px = self.playhead as f32 * pps - self.tl_scroll.x;
             if px > canvas_rect.width() - 40.0 || px < 0.0 {
-                self.tl_scroll.x =
-                    (self.playhead as f32 * pps - canvas_rect.width() * 0.25).clamp(0.0, max_scroll_x);
+                self.tl_scroll.x = (self.playhead as f32 * pps - canvas_rect.width() * 0.25)
+                    .clamp(0.0, max_scroll_x);
             }
         }
         // Mouse wheel over the canvas: scroll / Ctrl+wheel zoom.
@@ -5126,10 +7108,7 @@ impl App {
         let x_of = |t: f64| canvas_rect.left() + t as f32 * pps - scroll.x;
         let t_of = |x: f32| ((x - canvas_rect.left() + scroll.x) / pps) as f64;
         let row_y = |row: usize| -> f32 {
-            canvas_rect.top()
-                + RULER_HEIGHT
-                + heights.iter().take(row).sum::<f32>()
-                - scroll.y
+            canvas_rect.top() + RULER_HEIGHT + heights.iter().take(row).sum::<f32>() - scroll.y
         };
 
         // ----- tool palette -----
@@ -5144,7 +7123,11 @@ impl App {
                 (Tool::Select, "V", "選択ツール (V)"),
                 (Tool::Razor, "C", "レーザーツール (C): クリックで分割"),
                 (Tool::Hand, "H", "ハンドツール (H): ドラッグでスクロール"),
-                (Tool::Zoom, "Z", "ズームツール (Z): クリック拡大 / Alt+クリック縮小"),
+                (
+                    Tool::Zoom,
+                    "Z",
+                    "ズームツール (Z): クリック拡大 / Alt+クリック縮小",
+                ),
             ];
             for (i, (tool, label, tip)) in tools.iter().enumerate() {
                 let rect = egui::Rect::from_min_size(
@@ -5217,7 +7200,10 @@ impl App {
                     TrackKind::Audio => CLIP_AUDIO,
                 };
                 painter.rect_filled(
-                    egui::Rect::from_min_size(rect.min + egui::vec2(6.0, 5.0), egui::vec2(10.0, 10.0)),
+                    egui::Rect::from_min_size(
+                        rect.min + egui::vec2(6.0, 5.0),
+                        egui::vec2(10.0, 10.0),
+                    ),
                     2.0,
                     chip_color,
                 );
@@ -5276,9 +7262,17 @@ impl App {
                 let btn_w = 38.0;
                 let mut x = rect.left() + 5.0;
                 let mut mk = |ui: &mut egui::Ui, label: &str, on: bool, colour: egui::Color32| {
-                    let r = egui::Rect::from_min_size(egui::pos2(x, btn_y), egui::vec2(btn_w, 16.0));
+                    let r =
+                        egui::Rect::from_min_size(egui::pos2(x, btn_y), egui::vec2(btn_w, 16.0));
                     x += btn_w + 3.0;
-                    Self::small_toggle(ui, r, egui::Id::new(("track_tgl", track.id.0, label)), label, on, colour)
+                    Self::small_toggle(
+                        ui,
+                        r,
+                        egui::Id::new(("track_tgl", track.id.0, label)),
+                        label,
+                        on,
+                        colour,
+                    )
                 };
                 if mk(ui, "ロック", track.locked, ACCENT) {
                     let r = self.editor.set_track_flags(
@@ -5311,7 +7305,12 @@ impl App {
                         }
                     }
                     TrackKind::Audio => {
-                        if mk(ui, "ミュート", track.muted, egui::Color32::from_rgb(200, 80, 60)) {
+                        if mk(
+                            ui,
+                            "ミュート",
+                            track.muted,
+                            egui::Color32::from_rgb(200, 80, 60),
+                        ) {
                             let r = self.editor.set_track_audio(
                                 track.id,
                                 track.volume,
@@ -5323,7 +7322,12 @@ impl App {
                         }
                     }
                 }
-                if mk(ui, "ソロ", track.solo, egui::Color32::from_rgb(220, 180, 40)) {
+                if mk(
+                    ui,
+                    "ソロ",
+                    track.solo,
+                    egui::Color32::from_rgb(220, 180, 40),
+                ) {
                     let r = self.editor.set_track_audio(
                         track.id,
                         track.volume,
@@ -5567,8 +7571,7 @@ impl App {
 
             for clip in &track.clips {
                 let dragging_this = self.drag.map(|d| d.clip == clip.id).unwrap_or(false);
-                let trimming_this =
-                    self.trim_drag.map(|d| d.clip == clip.id).unwrap_or(false);
+                let trimming_this = self.trim_drag.map(|d| d.clip == clip.id).unwrap_or(false);
                 let (draw_start, draw_duration) = if dragging_this {
                     (self.drag.unwrap().current_start, clip.duration)
                 } else if trimming_this {
@@ -5640,10 +7643,8 @@ impl App {
                                 let thumb_w = (thumb_h * 16.0 / 9.0).max(20.0);
                                 let mut tx = rect.left() + 2.0;
                                 while tx < rect.right() - 4.0 {
-                                    let frac =
-                                        ((tx - rect.left()) / rect.width()) as f64;
-                                    let src_t = clip.source_in
-                                        + frac * draw_duration * clip.speed;
+                                    let frac = ((tx - rect.left()) / rect.width()) as f64;
+                                    let src_t = clip.source_in + frac * draw_duration * clip.speed;
                                     let idx = if media_dur > 0.0 {
                                         ((src_t / media_dur) * strip.len() as f64) as usize
                                     } else {
@@ -5691,8 +7692,7 @@ impl App {
                 if track.kind == TrackKind::Audio {
                     if let (Some(peaks), Some(media)) = (
                         clip.media_id().and_then(|id| self.waveforms.get(&id)),
-                        clip.media_id()
-                            .and_then(|id| self.editor.project.media(id)),
+                        clip.media_id().and_then(|id| self.editor.project.media(id)),
                     ) {
                         if media.duration > 0.0 && rect.width() > 8.0 && !peaks.is_empty() {
                             let wave_rect = rect.shrink(2.0);
@@ -5711,10 +7711,7 @@ impl App {
                                 let x = wave_rect.left() + i as f32 * 2.0;
                                 let hh = (amp * half_h).max(0.5);
                                 clip_painter.line_segment(
-                                    [
-                                        egui::pos2(x, mid_y - hh),
-                                        egui::pos2(x, mid_y + hh),
-                                    ],
+                                    [egui::pos2(x, mid_y - hh), egui::pos2(x, mid_y + hh)],
                                     egui::Stroke::new(
                                         1.0,
                                         egui::Color32::from_rgba_unmultiplied(220, 245, 225, 200),
@@ -5847,8 +7844,7 @@ impl App {
                         if pos.x - rect.left() <= TRIM_EDGE_PX
                             || rect.right() - pos.x <= TRIM_EDGE_PX
                         {
-                            ui.ctx()
-                                .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
                     }
                 }
@@ -5899,9 +7895,8 @@ impl App {
                         let on_head = pos.x - rect.left() <= TRIM_EDGE_PX;
                         let on_tail = rect.right() - pos.x <= TRIM_EDGE_PX;
                         if (on_head || on_tail) && rect.width() > TRIM_EDGE_PX * 3.0 {
-                            let media = clip
-                                .media_id()
-                                .and_then(|id| self.editor.project.media(id));
+                            let media =
+                                clip.media_id().and_then(|id| self.editor.project.media(id));
                             let (min, max) = if on_head {
                                 let prev_end = track
                                     .clips
@@ -5977,8 +7972,7 @@ impl App {
                             }
                         } else if let Some(drag) = self.drag {
                             if drag.clip == clip.id {
-                                let delta =
-                                    (pos.x - drag.pointer_start_x) as f64 / pps as f64;
+                                let delta = (pos.x - drag.pointer_start_x) as f64 / pps as f64;
                                 let raw = (drag.orig_start + delta).max(0.0);
                                 // Row under the pointer (variable heights).
                                 let mut acc = canvas_rect.top() + RULER_HEIGHT - scroll.y;
@@ -6047,7 +8041,10 @@ impl App {
                             egui::pos2(sx, band.bottom()),
                             egui::pos2(sx + band.height(), band.top()),
                         ],
-                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 200, 80, 120)),
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(255, 200, 80, 120),
+                        ),
                     );
                     sx += 8.0;
                 }
@@ -6129,9 +8126,11 @@ impl App {
                                     t.duration = drag.orig.duration;
                                 }
                                 if (final_dur - drag.orig.duration).abs() > 1e-9 {
-                                    let r = self
-                                        .editor
-                                        .set_transition(tr.id, final_dur, drag.orig.kind);
+                                    let r = self.editor.set_transition(
+                                        tr.id,
+                                        final_dur,
+                                        drag.orig.kind,
+                                    );
                                     self.report(r, "トランジションの長さを変更しました");
                                 }
                             }
@@ -6253,10 +8252,10 @@ impl eframe::App for App {
             }
         }
 
-        self.poll_export();
-        if self.export.is_some() {
-            ctx.request_repaint();
-        }
+        self.poll_export_queue(ctx);
+        self.poll_proxy(ctx);
+        self.poll_subtitle(ctx);
+        self.poll_frame_png();
         // Background loaders (thumbnails / waveforms / strips) deliver
         // results asynchronously; keep repainting while any are in
         // flight so their messages get polled even when the UI would
@@ -6293,7 +8292,7 @@ impl eframe::App for App {
                 self.effect_controls(ctx);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let avail = ui.available_size();
-                    let monitor_h = (avail.y - 150.0).max(140.0);
+                    let monitor_h = (avail.y - 215.0).max(140.0);
                     ui.horizontal_top(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width((avail.x / 2.0 - 4.0).max(160.0));
@@ -6316,7 +8315,7 @@ impl eframe::App for App {
                 self.scopes_panel(ctx);
                 self.color_controls(ctx);
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let h = (ui.available_height() - 60.0).max(140.0);
+                    let h = (ui.available_height() - 95.0).max(140.0);
                     self.program_monitor(ui, h, true);
                 });
             }
@@ -6335,6 +8334,7 @@ impl eframe::App for App {
         }
         self.new_project_dialog(ctx);
         self.settings_dialog(ctx);
+        self.subtitle_panel(ctx);
     }
 }
 
@@ -6350,8 +8350,7 @@ fn probe_audio_device() -> Option<(u32, usize, cpal::SampleFormat)> {
     if let Ok(configs) = device.supported_output_configs() {
         let mut fallback: Option<(u32, usize, cpal::SampleFormat)> = None;
         for range in configs {
-            let rate_ok =
-                range.min_sample_rate().0 <= 48000 && 48000 <= range.max_sample_rate().0;
+            let rate_ok = range.min_sample_rate().0 <= 48000 && 48000 <= range.max_sample_rate().0;
             if rate_ok && range.sample_format() == cpal::SampleFormat::F32 {
                 return Some((48000, range.channels() as usize, cpal::SampleFormat::F32));
             }
@@ -6434,10 +8433,7 @@ fn build_audio_stream(
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!(
-                "video-edit-studio v{}",
-                env!("CARGO_PKG_VERSION")
-            ))
+            .with_title(format!("video-edit-studio v{}", env!("CARGO_PKG_VERSION")))
             .with_inner_size([1600.0, 900.0]),
         ..Default::default()
     };

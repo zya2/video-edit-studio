@@ -10,3 +10,13 @@ description = "video-edit-studio media layer: FFmpeg probing, preview frames, ex
 ves-core = { path = "../ves-core" }
 serde.workspace = true
 serde_json.workspace = true
+# whisper.cpp / model downloads. ureq's default `rustls` feature
+# pulls aws-lc-rs, whose Windows build needs NASM/CMake; instead use
+# rustls with the ring provider (builds with just a C compiler on
+# the windows-latest CI runner) and the OS certificate store via
+# platform-verifier (also copes with TLS-inspecting proxies). The
+# provider is installed once in whisper::ensure_tls_provider.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# whisper-bin-x64.zip extraction; deflate only, pure-Rust backend.
+zip = { version = "2", default-features = false, features = ["deflate"] }

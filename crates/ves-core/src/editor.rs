@@ -12,6 +12,7 @@
 //! exact transition list alongside the clips.
 
 use crate::model::*;
+use crate::subtitle::{normalize_segments, SubtitleSegment};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +186,13 @@ enum Command {
         index: usize,
     },
     RemoveTrack {
+        track_id: TrackId,
+    },
+    /// Removes a track even when it still holds clips. Only produced
+    /// as the inverse of inserting a track that already carries clips
+    /// (subtitle-track import), so undoing that import works; the
+    /// public `remove_track` keeps its empty-track guard.
+    RemoveTrackForce {
         track_id: TrackId,
     },
     /// Moves a clip between tracks. `clip` carries the placement the
@@ -776,7 +784,19 @@ impl Command {
                 let track_id = track.id;
                 let index = index.min(project.tracks.len());
                 project.tracks.insert(index, track);
-                Ok(Command::RemoveTrack { track_id })
+                Ok(Command::RemoveTrackForce { track_id })
+            }
+            Command::RemoveTrackForce { track_id } => {
+                let index = project
+                    .tracks
+                    .iter()
+                    .position(|t| t.id == track_id)
+                    .ok_or(EditError::TrackNotFound(track_id))?;
+                let removed = project.tracks.remove(index);
+                Ok(Command::InsertTrack {
+                    track: removed,
+                    index,
+                })
             }
             Command::RemoveTrack { track_id } => {
                 let index = project
@@ -1027,9 +1047,28 @@ impl Editor {
             height,
             fps,
             has_audio,
+            proxy_path: None,
         });
         self.dirty = true;
         id
+    }
+
+    /// Records (or clears) the generated proxy file for a media item.
+    /// Like media registration this is not an undoable edit.
+    pub fn set_media_proxy(
+        &mut self,
+        media_id: MediaId,
+        proxy_path: Option<String>,
+    ) -> Result<(), EditError> {
+        let media = self
+            .project
+            .media
+            .iter_mut()
+            .find(|m| m.id == media_id)
+            .ok_or(EditError::MediaNotFound(media_id))?;
+        media.proxy_path = proxy_path;
+        self.dirty = true;
+        Ok(())
     }
 
     // ---------- tracks ----------
@@ -1071,6 +1110,63 @@ impl Editor {
     /// are rejected.
     pub fn remove_track(&mut self, track_id: TrackId) -> Result<(), EditError> {
         self.execute(Command::RemoveTrack { track_id })
+    }
+
+    /// Creates a new video track (on top of the existing video
+    /// tracks) holding one text clip per subtitle segment, all
+    /// sharing `template` style and `transform` placement. Segments
+    /// are normalised first (sorted, overlaps resolved, minimum
+    /// duration enforced — see [`normalize_segments`]); split long
+    /// cues beforehand with `split_long_segments` if wanted. The
+    /// whole import is a single undo step. Returns the new track id
+    /// and the number of clips placed.
+    pub fn add_subtitle_track(
+        &mut self,
+        name: impl Into<String>,
+        segments: &[SubtitleSegment],
+        template: &TextProps,
+        transform: Transform,
+    ) -> Result<(TrackId, usize), EditError> {
+        let segments = normalize_segments(segments);
+        if segments.is_empty() {
+            return Err(EditError::InvalidRange("字幕セグメントがありません".into()));
+        }
+        let index = self
+            .project
+            .tracks
+            .iter()
+            .rposition(|t| t.kind == TrackKind::Video)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let track_id = TrackId(self.project.alloc_id());
+        let mut clips = Vec::with_capacity(segments.len());
+        for seg in &segments {
+            let mut props = template.clone();
+            props.text = seg.text.clone();
+            let mut clip = Clip::new_text(
+                ClipId(self.project.alloc_id()),
+                seg.start,
+                seg.duration(),
+                props,
+            );
+            clip.transform = transform;
+            clips.push(clip);
+        }
+        let count = clips.len();
+        let track = Track {
+            id: track_id,
+            kind: TrackKind::Video,
+            name: name.into(),
+            clips,
+            locked: false,
+            muted: false,
+            hidden: false,
+            volume: 1.0,
+            pan: 0.0,
+            solo: false,
+        };
+        self.execute(Command::InsertTrack { track, index })?;
+        Ok((track_id, count))
     }
 
     /// Sets a track's audio parameters. `volume` is clamped to
@@ -1466,6 +1562,22 @@ impl Editor {
         };
         let mut keyframes = clip.keyframes.clone();
         keyframes.set(prop, t, v, interp);
+        self.execute(Command::SetKeyframes {
+            track,
+            clip_id,
+            keyframes,
+        })
+    }
+
+    /// Replaces a clip's whole keyframe set in one undo step (UI
+    /// quick actions such as opacity fades, which set two
+    /// keyframes at once).
+    pub fn set_clip_keyframes(
+        &mut self,
+        clip_id: ClipId,
+        keyframes: Keyframes,
+    ) -> Result<(), EditError> {
+        let (track, _) = self.locate(clip_id)?;
         self.execute(Command::SetKeyframes {
             track,
             clip_id,

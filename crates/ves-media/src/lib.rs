@@ -2,27 +2,54 @@
 //!
 //! Everything runs the external `ffmpeg`/`ffprobe` binaries (found next
 //! to the executable or on PATH). Keeping FFmpeg out-of-process means an
-//! encoder crash can never take the editor down with it.
+//! encoder crash can never take the editor down with it. whisper.cpp
+//! (automatic subtitles) follows the same rule: downloaded on first
+//! use into the app data folder and run as a child process.
 
 pub mod export;
 pub mod expr;
 pub mod frame;
 pub mod graph;
 pub mod preview;
+pub mod proxy;
+pub mod queue;
 pub mod text;
 pub mod tools;
+pub mod whisper;
 
 pub use export::{
-    build_export_plan, export_mp4, list_encoders, parse_encoders, pick_encoder, ExportInput,
-    ExportOptions, ExportPlan, ExportReport, ENCODER_PREFERENCE,
+    build_export_plan, build_export_plan_with, export_mp4, list_encoders, measure_loudness,
+    parse_encoders, parse_loudnorm_json, pick_encoder, ExportInput, ExportOptions, ExportPlan,
+    ExportReport, LoudnessReport, ENCODER_PREFERENCE,
 };
-pub use frame::{extract_frame, peaks_from_f32le, waveform_peaks, Frame};
+pub use frame::{
+    export_frame_png, extract_frame, peaks_from_f32le, save_frame_png, waveform_peaks, Frame,
+};
 pub use preview::{
     build_preview_audio_plan, build_preview_video_plan, AudioShared, PreviewAudio,
     PreviewAudioPlan, PreviewEngine, PreviewInput, PreviewScale, PreviewVideoPlan,
 };
-pub use text::{ensure_text_png, ensure_text_renders, find_font, text_cache_path, TextRender};
-pub use tools::{find_tools, parse_probe_json, probe_media, FfmpegTools, MediaInfo};
+pub use proxy::{
+    generate_proxy, proxy_active, proxy_file_name, proxy_output_path, resolve_media_path, MediaUse,
+    ProxyHeight, ProxyOptions,
+};
+pub use queue::{run_export_queue, run_queue, ExportJob, ExportJobOutcome, JobState, QueueEvent};
+pub use text::{
+    char_width_factor, drawtext_filter, ensure_text_png, ensure_text_renders, estimate_text_width,
+    find_font, max_chars_per_line, resolved_font_path, text_block_size, text_cache_dir,
+    text_cache_path, text_render, text_render_with_wrap, wrap_telop_text, TextRender,
+    DEFAULT_WRAP_RATIO,
+};
+pub use tools::{
+    find_tools, helper_command, no_window, parse_probe_json, probe_media, FfmpegTools, MediaInfo,
+};
+pub use whisper::{
+    default_app_data_dir, download_file, ensure_whisper_cli, ensure_whisper_model,
+    export_timeline_wav16k, extract_whisper_zip, parse_whisper_json, parse_whisper_progress_line,
+    transcribe, whisper_cli_args, whisper_cli_path, whisper_dir, whisper_model_path,
+    whisper_status, DownloadProgress, TranscribeProgress, WhisperModel, WhisperStatus,
+    WHISPER_BIN_URL, WHISPER_MODEL_BASE_URL, WHISPER_VERSION,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaError {
@@ -33,11 +60,17 @@ pub enum MediaError {
     NoAudioStream(String),
     EmptyProject,
     Io(String),
-    /// The export was cancelled via `ExportOptions::cancel`; the
-    /// partial output file was removed.
+    /// The operation was cancelled via its cancel flag; partial
+    /// output files were removed.
     Cancelled,
     /// Telop PNG rendering failed (e.g. no usable font found).
     TextRenderFailed(String),
+    /// Proxy generation failed.
+    ProxyFailed(String),
+    /// whisper download/extraction failed.
+    DownloadFailed(String),
+    /// whisper-cli execution or output parsing failed.
+    WhisperFailed(String),
 }
 
 impl std::fmt::Display for MediaError {
@@ -57,9 +90,18 @@ impl std::fmt::Display for MediaError {
                 write!(f, "タイムラインにクリップがありません")
             }
             MediaError::Io(msg) => write!(f, "入出力エラー: {msg}"),
-            MediaError::Cancelled => write!(f, "書き出しをキャンセルしました"),
+            MediaError::Cancelled => write!(f, "キャンセルしました"),
             MediaError::TextRenderFailed(msg) => {
                 write!(f, "テロップの描画に失敗しました: {msg}")
+            }
+            MediaError::ProxyFailed(msg) => {
+                write!(f, "プロキシの生成に失敗しました:\n{msg}")
+            }
+            MediaError::DownloadFailed(msg) => {
+                write!(f, "ダウンロードに失敗しました: {msg}")
+            }
+            MediaError::WhisperFailed(msg) => {
+                write!(f, "自動字幕に失敗しました:\n{msg}")
             }
         }
     }

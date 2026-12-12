@@ -191,8 +191,10 @@ pub fn build_preview_video_plan(
             continue;
         }
         for clip in &track.clips {
+            // Telop block size is filled in below from the render;
+            // media size here. (0,0) marks text until then.
             let (media_duration, src_w, src_h) = if clip.is_text() {
-                (None, project.width, project.height)
+                (None, 0, 0)
             } else {
                 let media = project
                     .media(clip.media_id().unwrap())
@@ -209,8 +211,9 @@ pub fn build_preview_video_plan(
                 continue;
             };
             let idx = inputs.len();
-            if let Some(props) = clip.text_props() {
+            let (src_w, src_h, natural_size) = if let Some(props) = clip.text_props() {
                 let render = text_render(props, project.width, project.height);
+                let block = (render.block_width, render.block_height);
                 inputs.push(PreviewInput {
                     media_id: MediaId(0),
                     path: render.path.clone(),
@@ -221,17 +224,24 @@ pub fn build_preview_video_plan(
                 if !text_renders.iter().any(|r| r.path == render.path) {
                     text_renders.push(render);
                 }
+                (block.0, block.1, true)
             } else {
                 let media_id = clip.media_id().unwrap();
                 let media = project.media(media_id).unwrap();
                 inputs.push(PreviewInput {
                     media_id,
-                    path: PathBuf::from(&media.path),
+                    // Preview/scrub use the proxy when available.
+                    path: crate::proxy::resolve_media_path(
+                        project,
+                        media,
+                        crate::proxy::MediaUse::Preview,
+                    ),
                     seek: win.seek,
                     loop_image: media.kind == MediaKind::Image,
                     lavfi: None,
                 });
-            }
+                (src_w, src_h, false)
+            };
             let label = format!("v{video_count}");
             let (statements, overlay) = video_filters(
                 &VideoChainParams {
@@ -250,6 +260,7 @@ pub fn build_preview_video_plan(
                     post_pad: win.post_pad,
                     src_w,
                     src_h,
+                    natural_size,
                 },
                 &format!("{idx}:v"),
                 &label,
@@ -351,7 +362,11 @@ pub fn build_preview_audio_plan(
             let idx = inputs.len();
             inputs.push(PreviewInput {
                 media_id,
-                path: PathBuf::from(&media.path),
+                path: crate::proxy::resolve_media_path(
+                    project,
+                    media,
+                    crate::proxy::MediaUse::Preview,
+                ),
                 seek: win.seek,
                 loop_image: false,
                 lavfi: None,
@@ -409,7 +424,7 @@ pub fn build_preview_audio_plan(
     })
 }
 
-fn add_inputs(cmd: &mut std::process::Command, inputs: &[PreviewInput]) {
+pub(crate) fn add_inputs(cmd: &mut std::process::Command, inputs: &[PreviewInput]) {
     for input in inputs {
         if let Some(lavfi) = &input.lavfi {
             cmd.args(["-f", "lavfi", "-i", lavfi]);

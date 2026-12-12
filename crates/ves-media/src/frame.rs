@@ -118,3 +118,97 @@ pub fn peaks_from_f32le(bytes: &[u8], buckets: usize) -> Vec<f32> {
         })
         .collect()
 }
+
+/// Saves one composited timeline frame at `time` seconds as a PNG
+/// (full project resolution). With `full_quality` the original media
+/// is used even when proxies are enabled; otherwise the preview
+/// path (proxy when available) is used, which is faster.
+pub fn export_frame_png(
+    tools: &FfmpegTools,
+    project: &ves_core::Project,
+    time: f64,
+    out_path: &Path,
+    full_quality: bool,
+) -> Result<(), MediaError> {
+    let owned;
+    let project = if full_quality && project.use_proxies {
+        owned = {
+            let mut p = project.clone();
+            p.use_proxies = false;
+            p
+        };
+        &owned
+    } else {
+        project
+    };
+    // Clamp inside the timeline: at exactly the end there is no
+    // frame to take.
+    let time = time.clamp(
+        0.0,
+        (project.duration() - 1.0 / project.fps.max(1.0)).max(0.0),
+    );
+    let plan = crate::preview::build_preview_video_plan(
+        project,
+        time,
+        crate::preview::PreviewScale::Full,
+    )?;
+    crate::text::ensure_text_renders(tools, &plan.text_renders)?;
+    let mut cmd = tools.ffmpeg_command();
+    cmd.args(["-y", "-v", "error", "-nostdin"]);
+    crate::preview::add_inputs(&mut cmd, &plan.inputs);
+    let output = cmd
+        .arg("-filter_complex")
+        .arg(&plan.filter_complex)
+        .args(["-map", "[vout]", "-frames:v", "1"])
+        .arg(out_path)
+        .output()
+        .map_err(|e| MediaError::Io(e.to_string()))?;
+    if !output.status.success() {
+        return Err(MediaError::FrameFailed(format!(
+            "フレームPNGの書き出しに失敗しました: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .last()
+                .unwrap_or("")
+        )));
+    }
+    Ok(())
+}
+
+/// Encodes an in-memory RGBA [`Frame`] (e.g. from [`extract_frame`]
+/// for the source monitor) as a PNG file.
+pub fn save_frame_png(
+    tools: &FfmpegTools,
+    frame: &Frame,
+    out_path: &Path,
+) -> Result<(), MediaError> {
+    use std::io::Write;
+    let mut child = tools
+        .ffmpeg_command()
+        .args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
+        .args(["-s", &format!("{}x{}", frame.width, frame.height)])
+        .args(["-i", "pipe:0", "-frames:v", "1"])
+        .arg(out_path)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| MediaError::Io(e.to_string()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&frame.rgba)
+            .map_err(|e| MediaError::Io(e.to_string()))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| MediaError::Io(e.to_string()))?;
+    if !output.status.success() {
+        return Err(MediaError::FrameFailed(format!(
+            "フレームPNGの書き出しに失敗しました: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .last()
+                .unwrap_or("")
+        )));
+    }
+    Ok(())
+}

@@ -46,13 +46,23 @@ pub fn find_tools() -> Result<FfmpegTools, MediaError> {
 
 /// Suppresses the console window Windows would otherwise open for a
 /// child process spawned from a GUI app. Without CREATE_NO_WINDOW every
-/// ffmpeg/ffprobe spawn flashes a CMD window on screen.
-fn no_window(cmd: &mut Command) -> &mut Command {
+/// ffmpeg/ffprobe spawn flashes a CMD window on screen. Every child
+/// process in ves-media (ffmpeg, ffprobe, whisper-cli) must go
+/// through this.
+pub fn no_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    cmd
+}
+
+/// A `Command` for an arbitrary helper binary (e.g. whisper-cli)
+/// with the console window suppressed, same as ffmpeg spawns.
+pub fn helper_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    no_window(&mut cmd);
     cmd
 }
 

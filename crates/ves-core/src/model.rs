@@ -52,6 +52,10 @@ fn default_one() -> f64 {
     1.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_marker_color() -> [u8; 4] {
     [255, 200, 0, 255]
 }
@@ -85,6 +89,12 @@ pub struct Media {
     pub height: u32,
     pub fps: f64,
     pub has_audio: bool,
+    /// Generated proxy file (720p/540p editing copy), when one has
+    /// been made. Preview/scrub use it when [`Project::use_proxies`]
+    /// is on; export always uses [`Media::path`]. `None` in project
+    /// files written before Phase 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_path: Option<String>,
 }
 
 impl Media {
@@ -462,6 +472,54 @@ impl TextProps {
             ..TextProps::default()
         }
     }
+}
+
+/// Built-in telop style presets for the UI's preset picker:
+/// `(display name, template)`. The template's `text` is empty; the
+/// caller keeps the clip's current text and adopts the style fields.
+/// Font sizes are for a 1080p canvas — scale by `height / 1080` for
+/// other project sizes.
+pub fn text_presets() -> Vec<(&'static str, TextProps)> {
+    let base = TextProps::default();
+    vec![
+        (
+            "白文字・黒縁取り",
+            TextProps {
+                font_size: 64.0,
+                color: [255, 255, 255, 255],
+                outline_enabled: true,
+                ..base.clone()
+            },
+        ),
+        (
+            "黄文字・黒縁取り",
+            TextProps {
+                font_size: 64.0,
+                color: [255, 235, 59, 255],
+                outline_enabled: true,
+                ..base.clone()
+            },
+        ),
+        (
+            "黒帯・白文字",
+            TextProps {
+                font_size: 56.0,
+                color: [255, 255, 255, 255],
+                bg_enabled: true,
+                bg_color: [0, 0, 0, 200],
+                ..base.clone()
+            },
+        ),
+        (
+            "大見出し",
+            TextProps {
+                font_size: 120.0,
+                color: [255, 255, 255, 255],
+                outline_enabled: true,
+                ..base
+            },
+        ),
+    ]
 }
 
 /// What a clip shows: a piece of imported media, or generated text.
@@ -992,6 +1050,11 @@ pub struct Project {
     /// Timeline markers, sorted by `t`.
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// Use generated proxies for preview/scrub when available
+    /// (export always uses the originals). Defaults to `true`,
+    /// including for project files written before Phase 3.
+    #[serde(default = "default_true")]
+    pub use_proxies: bool,
     /// Next id to hand out. Persisted so ids stay unique across saves.
     pub next_id: u64,
 }
@@ -1010,6 +1073,7 @@ impl Project {
             tracks: Vec::new(),
             transitions: Vec::new(),
             markers: Vec::new(),
+            use_proxies: true,
             next_id: 1,
         };
         project.add_track(TrackKind::Video, "V1");
