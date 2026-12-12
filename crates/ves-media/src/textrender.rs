@@ -872,7 +872,7 @@ pub(crate) fn layout(
     } else {
         0.0
     };
-    let mut margin_x = 2.0
+    let base_margin = 2.0
         + outline_total
         + bold_r
         + if props.bg_enabled {
@@ -880,7 +880,13 @@ pub(crate) fn layout(
         } else {
             0.0
         };
-    let mut margin_y = margin_x;
+    // Glyph ink spills outside the em content box: descenders
+    // (and .notdef tofu boxes, 0.177em below the baseline in
+    // DejaVu) hang below it, accented caps rise above the ascent,
+    // and negative side bearings reach sideways. Allow for the
+    // spill so outlines are not clipped at the block edge.
+    let mut margin_x = base_margin + font_size * 0.1;
+    let mut margin_y = base_margin + font_size * 0.25;
     if props.shadow_enabled {
         margin_x += props.shadow_offset_x.abs() + props.shadow_blur.max(0.0);
         margin_y += props.shadow_offset_y.abs() + props.shadow_blur.max(0.0);
@@ -1663,6 +1669,15 @@ mod tests {
         layout(p, w, h, &resolve(p))
     }
 
+    /// Measured advance of `c` in whatever font `p` resolves to
+    /// here: full-width in a Japanese font, ~0.6em for the
+    /// .notdef tofu fallback on CI runners without Japanese
+    /// fonts. Layout tests derive budgets and expectations from
+    /// this instead of assuming full-width glyphs.
+    fn advance_of(p: &TextProps, c: char) -> f64 {
+        resolve(p).advance(c, p.font_size)
+    }
+
     #[test]
     fn ruby_parse_separates_base_and_reading() {
         assert_eq!(
@@ -1690,12 +1705,36 @@ mod tests {
 
     #[test]
     fn wrap_uses_measured_width_within_budget() {
-        let p = props(&"あ".repeat(80));
+        // How many glyphs fit the 1920*0.9 budget depends on the
+        // resolved font's advance; derive it, then feed two full
+        // lines plus one glyph.
+        let budget = 1920.0 * crate::text::DEFAULT_WRAP_RATIO;
+        let adv = advance_of(&props("あ"), 'あ');
+        assert!(adv > 0.0 && adv < budget, "advance {adv}");
+        let mut per_line = (budget / adv).floor() as usize;
+        while (per_line + 1) as f64 * adv <= budget {
+            per_line += 1;
+        }
+        while per_line as f64 * adv > budget {
+            per_line -= 1;
+        }
+        assert!(per_line >= 2, "per_line {per_line} advance {adv}");
+
+        let p = props(&"あ".repeat(per_line * 2 + 1));
         let layout = layout_of(&p, 1920, 1080);
-        // Budget is 1920*0.9 = 1728; 64px glyphs fit 27 per line.
         assert_eq!(layout.line_extents.len(), 3, "{:?}", layout.line_extents);
         for extent in &layout.line_extents {
-            assert!(*extent <= 1728.0 + 1.0, "line too wide: {extent}");
+            assert!(*extent <= budget + 1.0, "line too wide: {extent}");
+        }
+        // The first two lines are packed to the measured capacity,
+        // the last holds the single remaining glyph.
+        let packed = per_line as f64 * adv;
+        for (i, want) in [packed, packed, adv].iter().enumerate() {
+            assert!(
+                (layout.line_extents[i] - want).abs() < 1.0,
+                "line {i}: {} want {want}",
+                layout.line_extents[i]
+            );
         }
         assert!(layout.block_w <= 1920, "block {}", layout.block_w);
         assert_eq!(layout.block_w % 2, 0);
@@ -1704,15 +1743,47 @@ mod tests {
 
     #[test]
     fn wrap_kinsoku_keeps_punctuation_off_line_head() {
-        // Budget 320*0.9=288 fits 4 glyphs of 64px (256) not 5 (320);
-        // the 。 must be pulled onto line 1.
+        // Pick a canvas whose wrap budget fits あいうえ exactly but
+        // not the following 。, whatever the resolved font's
+        // advances are; the 。 must be pulled onto line 1.
         let p = props("あいうえ。おかき");
-        let layout = layout_of(&p, 320, 1080);
+        let resolved = resolve(&p);
+        let adv = |c: char| resolved.advance(c, p.font_size);
+        let head: f64 = "あいうえ".chars().map(adv).sum();
+        let punct = adv('。');
+        let tail: f64 = "おかき".chars().map(adv).sum();
+        assert!(head > 0.0 && punct > 0.0, "head {head} punct {punct}");
+        let ratio = crate::text::DEFAULT_WRAP_RATIO;
+        let mut canvas_w = ((head + punct * 0.5) / ratio).round() as u32;
+        while canvas_w as f64 * ratio < head {
+            canvas_w += 1;
+        }
+        while canvas_w as f64 * ratio >= head + punct {
+            canvas_w -= 1;
+        }
+        let budget = (canvas_w as f64 * ratio).max(p.font_size);
+        assert!(
+            budget >= head && budget < head + punct,
+            "budget {budget} head {head} punct {punct}"
+        );
+
+        let layout = layout_of(&p, canvas_w, 1080);
         assert_eq!(layout.line_extents.len(), 2, "{:?}", layout.line_extents);
         assert!(
-            layout.line_extents[0] > 288.0,
+            layout.line_extents[0] > budget,
             "。 pulled onto line 1 (overflow): {:?}",
             layout.line_extents
+        );
+        assert!(
+            (layout.line_extents[0] - (head + punct)).abs() < 1.0,
+            "line 1: {} want {}",
+            layout.line_extents[0],
+            head + punct
+        );
+        assert!(
+            (layout.line_extents[1] - tail).abs() < 1.0,
+            "line 2: {} want {tail}",
+            layout.line_extents[1]
         );
     }
 
@@ -1796,7 +1867,7 @@ mod tests {
                 color: [0, 0, 255, 255],
             },
         ];
-        let (w, _h, rgba) = render_final(&p, 1920, 1080).unwrap();
+        let (w, h, rgba) = render_final(&p, 1920, 1080).unwrap();
         let white = bbox_of(&rgba, w, |px| {
             px[3] > 200 && px[0] > 200 && px[1] > 200 && px[2] > 200
         })
@@ -1821,6 +1892,13 @@ mod tests {
         assert!(
             blue.1 < red.1 && blue.3 > red.3,
             "blue {blue:?} red {red:?}"
+        );
+        // Nothing is clipped at the block edge: glyph ink that
+        // spills below the baseline (descenders, .notdef tofu)
+        // plus its outline must fit inside the margins.
+        assert!(
+            blue.0 > 0 && blue.1 > 0 && blue.2 + 1 < w && blue.3 + 1 < h,
+            "blue {blue:?} clipped in block {w}x{h}"
         );
     }
 
